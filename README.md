@@ -85,6 +85,44 @@ moment injection actually takes, letting it disconnect immediately after.
 into whatever matches right now (retrying for a few seconds if the process isn't up yet) and exits,
 instead of watching forever.
 
+#### Triage after the game exits (`--triage-only`)
+
+`--once` has left by the time the game exits, so nothing appends the load triage
+([What you get](#what-you-get)). A launcher that wraps the game command can run it afterwards:
+
+```bash
+bpcrash-watch --triage-only <session-file> <triage-exe> <Proton command...>
+# e.g.  bpcrash-watch --triage-only "$dir/session.abc" "$dir/bpcrash.exe" /path/to/proton run
+```
+
+It picks this session's report, runs `<Proton command...> <triage-exe> --triage <report> <game exe>`
+once, and returns that exit code (0 with no report to triage). It keeps no Wine process alive, and
+it sets no time limit of its own: wrap it in `timeout`.
+
+The session file is three lines, written from inside Wine by whatever knows them (a DLL or hook in
+the game process):
+
+```
+<Windows pid of the game>
+<Windows path of the game exe>
+<Windows path of the folder the reports land in>
+```
+
+- The file must sit in the report folder: its own directory is where the reports are looked for,
+  and the third line is only that same folder as Wine names it.
+- Its modification time is the session start. Reports older than it are ignored, because Wine
+  hands out the same low pids on every launch and an old report would otherwise match.
+- Both paths must be absolute drive paths (`Z:\...`). Nothing is guessed from Linux mount points.
+
+mintfixed is the one consumer so far: its `bpcrash-proton.sh` launch wrapper creates the file, its
+hook fills it in, and the wrapper calls `--triage-only` when Steam's command returns.
+
+A `crash_context.json` written by Linux-native mintfixed names `mods_P.pak` by a POSIX path, which
+`bpcrash.exe` cannot resolve under Proton. When `installed_pak` also carries
+`"relative_path": "Content/Paks/mods_P.pak"`, the path comparison is skipped and the game's own
+`<Project>/Content/Paks/mods_P.pak` is checked by size and modification time alone. No other
+relative path is accepted, and a Windows path is still compared as before.
+
 ### Status and reports
 
 Reports are named `bpcrash_<date>_<time>_<pid>_<seq>_t<tid>.txt` and land next to the DLL.
@@ -353,6 +391,14 @@ and the dbghelp path, without needing a game:
 
 ```bash
 cmake --build build --config Release --target selftest && build/Release/selftest.exe
+```
+
+`report_selection_test` checks which report a finished session is triaged from (pid, sequence,
+fatal first, session cutoff). The code is shared with `bpcrash-watch`, so it builds on both sides:
+
+```bash
+cmake --build build --config Release --target report_selection_test && build/Release/report_selection_test.exe
+g++ -O2 -std=c++20 -o report_selection_test tests/report_selection.cpp && ./report_selection_test
 ```
 
 ## Credits and license
