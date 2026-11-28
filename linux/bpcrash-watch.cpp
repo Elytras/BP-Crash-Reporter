@@ -28,6 +28,12 @@ Usage:
 WINEPREFIX must already be set in the environment (same as running bpcrash.exe by hand); it is
 inherited by the `wine` child unchanged. The target process name comes from bpcrash.cfg next to
 bpcrash.exe, exactly as the Windows loader itself reads it.
+
+    bpcrash-watch --triage-only <session-file> <triage-exe> <Proton command...>
+
+is the finite post-exit mode (session-triage.h): run it once the game has exited, and it picks
+this session's crash report and runs `<Proton command...> <triage-exe> --triage <report> <game>`.
+It watches nothing and needs no WINEPREFIX of its own; the Proton command carries the environment.
 */
 
 #include <cstdio>
