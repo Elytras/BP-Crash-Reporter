@@ -431,6 +431,33 @@ void TestMintfixedContext()
         CHECK(mintfixed::Load(exe).stale);
         writeContext(stampInstalledPak(minimal));
         CHECK(mintfixed::Load(exe).valid);
+
+        // Linux-native mintfixed names the merged PAK by a POSIX path, which this exe cannot
+        // resolve under Proton. The one fixed relative locator stands in for the path check,
+        // and nothing else does; size and mtime are still compared.
+        const auto portable = [&](const char* path, const char* relative) {
+            auto json = nlohmann::json::parse(stampInstalledPak(minimal));
+            json["installed_pak"]["path"] = path;
+            if (relative) json["installed_pak"]["relative_path"] = relative;
+            return json;
+        };
+        const char* posixPak = "/home/deck/steamapps/common/Deep Rock Galactic/FSD/Content/Paks/mods_P.pak";
+        const char* locator = "Content/Paks/mods_P.pak";
+        writeContext(portable(posixPak, locator).dump());
+        CHECK(mintfixed::Load(exe).valid);
+        writeContext(portable(posixPak, nullptr).dump());
+        CHECK(mintfixed::Load(exe).stale);   // no locator: the path must be this install's
+        writeContext(portable(posixPak, "Content/Paks/other.pak").dump());
+        CHECK(mintfixed::Load(exe).stale);   // any other locator is ignored
+        writeContext(portable("/home/deck/FSD/Content/Paks/other.pak", locator).dump());
+        CHECK(mintfixed::Load(exe).stale);   // the path must name the merged PAK
+        writeContext(portable("C:/Games/FSD/Content/Paks/mods_P.pak", locator).dump());
+        CHECK(mintfixed::Load(exe).stale);   // a Windows path keeps the path check
+        auto wrongSize = portable(posixPak, locator);
+        wrongSize["installed_pak"]["byte_size"] = wrongSize["installed_pak"]["byte_size"].get<std::uint64_t>() + 1;
+        writeContext(wrongSize.dump());
+        CHECK(mintfixed::Load(exe).stale);   // portable still checks the size
+
         fs::remove(installed);
         CHECK(mintfixed::Load(exe).stale); // Uninstall / missing merged PAK.
 

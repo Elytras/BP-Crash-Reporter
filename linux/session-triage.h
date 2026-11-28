@@ -5,6 +5,7 @@
 
 #include <cerrno>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -84,6 +85,7 @@ namespace bpc_session
         if (child == 0)
         {
             ::execvp(childArgs[0], childArgs.data());
+            std::fprintf(stderr, "Could not run %s: %s\n", childArgs[0], std::strerror(errno));
             ::_exit(127);
         }
         // The caller owns the process lifetime and must enforce a timeout.
