@@ -92,7 +92,10 @@ std::map<std::string, Candidate> FindCandidates(const std::string& report, const
         const bool isLoad = inLoadTriage && trustedLoadContext &&
                             (label.starts_with("creating:") || label.starts_with("missing :") ||
                              label.starts_with("in file :"));
-        if (!isFrame && !isFatal && !isLoad) continue;
+        // The function frame #0 was calling when it faulted (Dump.cpp, DumpPendingCall). It has no
+        // frame of its own, and its package is the one a stale mod usually ships.
+        const bool isPending = !inLoadTriage && label.starts_with("callee  : ");
+        if (!isFrame && !isFatal && !isLoad && !isPending) continue;
         const int weight = isFrame ? 2 : 3;
         auto add = [&](const std::string& original) {
             if (RuntimeInstancePath(original)) return;
@@ -103,7 +106,8 @@ std::map<std::string, Candidate> FindCandidates(const std::string& report, const
             if (record.display.empty()) record.display = original;
             record.weight = std::max(record.weight, weight);
             record.reasons.insert(isLoad ? "validated SuperStruct dependency" :
-                                  (isFatal ? "fatal/load context" : "Blueprint stack frame"));
+                                  isFatal ? "fatal/load context" :
+                                  isPending ? "pending call target" : "Blueprint stack frame");
         };
         for (auto it = std::sregex_iterator(line.begin(), line.end(), gamePath);
              it != std::sregex_iterator(); ++it) add((*it)[1]);
@@ -239,7 +243,7 @@ std::string AnalyzeMintfixed(const mintfixed::LoadedContext& loaded,
     });
     out << "ranked_mods.total         : " << ranked.size() << "\n";
     if (!ranked.empty()) {
-        out << "ranked_mods.score_weights : fatal=3, blueprint_frame=2\n";
+        out << "ranked_mods.score_weights : fatal=3, pending_call=3, blueprint_frame=2\n";
         for (std::size_t i = 0; i < ranked.size() && i < 15; ++i) {
             const auto& r = ranked[i];
             const auto prefix = "rank[" + std::to_string(i + 1) + "].";

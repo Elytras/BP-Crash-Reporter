@@ -20,6 +20,7 @@ name pool is enough to catch that.
 
 #include "../src/dll/Bytecode.h"
 #include "../src/dll/NamePool.h"
+#include "../src/dll/PendingCall.h"
 #include "../src/dll/Platform.h"
 #include "../src/dll/Symbols.h"
 #include "../src/dll/Ue.h"
@@ -139,6 +140,56 @@ namespace
         CHECK(::strcmp(out, "<code?>") == 0);
 
         std::printf("opcode  ok\n");
+    }
+
+    /* A fake stack holding what ProcessScriptFunction leaves while it copies arguments: the
+       callee's FFrame, linked back to the caller's, not yet started. */
+    void TestPendingCall()
+    {
+        using namespace ue;
+        static UClass functionClass{}, widgetClass{};
+        functionClass.CastFlags = CAST_UFunction;
+        static uint8_t script[2] = { 0x0B, 0x53 };
+        static UFunction callee{};
+        callee.Class = &functionClass;
+        callee.ScriptData = script;
+        static UObject widget{};
+        widget.Class = &widgetClass;
+
+        uint8_t callerCode[2] = { 0x00, pending::kEndFunctionParms };   // EX_LocalVariable, then the end
+        FFrame caller{};
+        caller.Code = callerCode;
+        const auto link = reinterpret_cast<uintptr_t>(&caller);
+
+        uintptr_t stack[64] = {};
+        stack[3] = link;                                   // the caller as a saved argument: no frame under it
+        auto* made = reinterpret_cast<FFrame*>(&stack[20]);
+        made->Node = &callee;
+        made->Object = &widget;
+        made->Code = script;
+        stack[20 + 14] = link;                             // PreviousFrame, +0x70 in 4.27
+        CHECK(pending::Find(stack, 64, &caller) == made);
+
+        made->Code = script + 1;                           // already running: not a pending call
+        CHECK(!pending::Find(stack, 64, &caller));
+        made->Code = script;
+        functionClass.CastFlags = CAST_UClass;             // Node is not a function
+        CHECK(!pending::Find(stack, 64, &caller));
+        functionClass.CastFlags = CAST_UFunction;
+        made->Object = reinterpret_cast<UObject*>(uintptr_t{ 0x10 });   // unreadable object
+        CHECK(!pending::Find(stack, 64, &caller));
+        made->Object = &widget;
+        stack[20 + 14] = 0;                                // no link back to the caller
+        CHECK(!pending::Find(stack, 64, &caller));
+        CHECK(!pending::Find(stack, 64, nullptr));
+
+        CHECK(pending::RanOutOfProperties(true, offsetof(FProperty, PropertyFlags), &caller));
+        CHECK(!pending::RanOutOfProperties(true, 0x48, &caller));       // some other null read
+        CHECK(!pending::RanOutOfProperties(false, 0x40, &caller));      // not a read fault
+        caller.Code = callerCode + 1;                                   // the argument list had ended
+        CHECK(!pending::RanOutOfProperties(true, 0x40, &caller));
+
+        std::printf("pending ok\n");
     }
 
     /* Symbolication against this exe's own PDB. Covers the whole dbghelp path end to end: dynamic
@@ -337,6 +388,22 @@ void TestMintfixedContext()
         CHECK(result.find("verification.causation    : not_established") != std::string::npos);
         CHECK(result.find("--- asset overlap analysis") == std::string::npos);
 
+        // The callee of a pending call has no frame of its own. Its package is attributed all the same.
+        {
+            const fs::path pendingReport = temp / "pending-crash.txt";
+            {
+                std::ofstream out(pendingReport);
+                out << "--- pending call (frame #0 was still passing its arguments) ---\n"
+                       "callee  : /Game/WeaponsNTools/_Crosshairs/NewCrosshairs/HUD_CroNewGrenadeLauncher.HUD_CroNewGrenadeLauncher_C:SetData\n"
+                       "on      : /Game/WeaponsNTools/DualMachinePistols/WPN_DualMPs.WPN_DualMPs_C:Ignored\n";
+            }
+            CHECK(triage::AppendTo(pendingReport, exe, {}));
+            std::ifstream pendingIn(pendingReport);
+            const std::string text((std::istreambuf_iterator<char>(pendingIn)), std::istreambuf_iterator<char>());
+            CHECK(text.find("ranked_mods.total         : 1") != std::string::npos);
+            CHECK(text.find("rank[1].mod                 : Nested PAK") != std::string::npos);
+        }
+
         // v1 must NOT be silently treated as indexed v2 data.
         { std::ofstream out(context); out << R"({"schema_version":1,"producer":"mintfixed","captured_after_successful_install":true})"; }
         CHECK(!mintfixed::Load(exe).valid);
@@ -513,6 +580,7 @@ int main()
     TestNames();
     TestPattern();
     TestBytecode();
+    TestPendingCall();
     TestSymbols();
     TestSections();
     TestTriage();
