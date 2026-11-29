@@ -190,6 +190,25 @@ arguments rendered by type. That covers ints, floats, bools, names, strings, obj
 class and name, arrays with their contents, and four common structs (`FVector`, `FRotator`,
 `FVector2D`, `FLinearColor`).
 
+**Pending call.** A crash while frame #0 is still passing arguments to a Blueprint function leaves
+that function off the stack, since it has not started. Its half-built frame is found on the native
+stack instead, and a section names it:
+
+```
+--- pending call (frame #0 was still passing its arguments) ---
+callee  : /Game/UI/Menu/ITM_Objective.ITM_Objective_C:SetData
+on      : /Engine/Transient.GameEngine_0.BP_GameInstance_C_0.ITM_Objective_C_12
+declares: 3 parameters, 3 properties in all
+verdict : argument count mismatch. Frame #0 had one more argument to pass, and SetData has no
+          parameter left to take it. ...
+args    : (as copied so far; the ones not reached yet are still zero)
+```
+
+The verdict is given for one crash only: an access violation reading address `0x40` in the VM's
+argument loop, which is what a caller passing more arguments than the callee has properties does.
+That is the mark of a mod shipping a Blueprint cooked for another version of the game, on either
+side of the call. The mintfixed attribution counts the callee's package like a stack frame's.
+
 **Engine fatal errors.** A `check()` failure, a `Fatal` log line or a `LowLevelFatalError` is not a
 hardware fault: UE raises it as exception `0x4000` with the message attached. It gets a report like
 any crash, with the code shown as `UE_FATAL_ERROR` and the message on an `assert  :` line.

@@ -9,6 +9,7 @@
 #include "Endpoint.h"
 #include "Interceptor.h"
 #include "NamePool.h"
+#include "PendingCall.h"
 #include "Platform.h"
 #include "Symbols.h"
 #include "Ue.h"
@@ -543,6 +544,60 @@ namespace
             DumpFrameSafe(count - 1 - i, frames[i]);
     }
 
+    /*
+    The call frame #0 was in the middle of making, which the stack above cannot show (see
+    PendingCall.h). It names the callee and the object, and prints the arguments that had been
+    copied into the callee's frame by then.
+
+    bpcrash.exe reads the `callee  :` line back for its mod attribution, since the callee's package
+    is the one a stale mod usually ships, so keep that label as it is.
+    */
+    void DumpPendingCall(EXCEPTION_POINTERS* ep)
+    {
+        if (!ep || !ep->ContextRecord || !ep->ExceptionRecord) return;
+
+        int count = 0;
+        const interceptor::Frame* frames = interceptor::Stack(count);
+        if (!count) return;
+        const FFrame* caller = frames[count - 1].frame;
+        const FFrame* made = pending::Find(reinterpret_cast<const uintptr_t*>(ep->ContextRecord->Rsp), 8192, caller);
+        if (!made) return;
+
+        char path[512], self[512], name[128];
+        names::PathOf(made->Node, path, sizeof(path));
+        names::PathOf(made->Object, self, sizeof(self));
+        names::Of(made->Node, name, sizeof(name));
+
+        int parms = 0, all = 0;
+        for (FField* f : FieldRange(made->Node))
+        {
+            if (plat::BadRead(f, sizeof(FProperty)) || !IsA(f, CAST_FProperty) || ++all > 4096) break;
+            const uint64_t flags = static_cast<FProperty*>(f)->PropertyFlags;
+            if ((flags & CPF_Parm) && !(flags & CPF_ReturnParm)) ++parms;
+        }
+
+        Add("--- pending call (frame #0 was still passing its arguments) ---\n");
+        Add("callee  : %s\n", path);
+        Add("on      : %s\n", self);
+        Add("declares: %d parameter%s, %d propert%s in all\n", parms, parms == 1 ? "" : "s", all, all == 1 ? "y" : "ies");
+
+        const auto* er = ep->ExceptionRecord;
+        const bool nullRead = er->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && er->NumberParameters >= 2 &&
+                              er->ExceptionInformation[0] == 0;
+        if (pending::RanOutOfProperties(nullRead, nullRead ? er->ExceptionInformation[1] : 0, caller))
+            Add("verdict : argument count mismatch. Frame #0 had one more argument to pass, and %s has no\n"
+                "          parameter left to take it. The two were compiled against different versions of each other:\n"
+                "          one of these two packages comes from a mod built for another version of the game.\n"
+                "          Update or remove the mod that ships it.\n", name);
+
+        if (!plat::BadRead(made->Locals, 1))
+        {
+            Add("args    : (as copied so far; the ones not reached yet are still zero)\n");
+            if (!DumpProperties(made->Node, made->Locals, true)) Add("       (function declares no parameters)\n");
+        }
+        Add("\n");
+    }
+
     // The handler.
 
     volatile LONG g_inHandler = 0;
@@ -585,6 +640,9 @@ namespace
 
             __try { DumpBlueprint(); }
             __except (EXCEPTION_EXECUTE_HANDLER) { Add("<blueprint pass faulted>\n"); }
+
+            __try { DumpPendingCall(ep); }
+            __except (EXCEPTION_EXECUTE_HANDLER) { Add("<pending call pass faulted>\n"); }
 
             /* Give back the PDBs of everything but the game itself, now that the report has had
                its use of them - otherwise an injected mod DLL's PDB stays locked and its next
