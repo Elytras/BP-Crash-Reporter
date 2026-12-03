@@ -280,6 +280,31 @@ It reads v10/v11 paks with stored or zlib entries, which covers the game's pak o
 With a mintfixed `crash_context.json` beside the reporter each package also lists the mods that ship it;
 without one the pak is the answer.
 
+### bitfix patches
+
+[bitfix](https://github.com/trumank/bitfix) is a proxy DLL that runs Lua scripts rewriting bytes of the
+game exe at startup, and it logs every byte it writes to `bitfix.txt` beside the exe. When that log holds
+the crashed process's session, the report gets one more section after the game exits:
+
+```
+--- bitfix patches (written by bpcrash.exe from bitfix.txt) ---
+session : 2026-11-15 18:00:31  bitfix v0.1.0-7cd8ee9, 7 patches ran, 57 bytes written
+observed: normal_terrain_scanner_mat/1 wrote 1 of the 16 bytes at the crash address, and they were still there
+frame   : terrain_memory_crash_fix/3 patched +0x3F86AE1, beside stack entry 0 (+0x3F86B00)
+verdict : the crash is on code a bitfix script rewrote (observed above). Disable that script to confirm.
+```
+
+- `observed`: the patch (`script/label`) wrote bytes of the faulting instruction's 16 `bytes`, and the
+  report shows those values. This is what the session did, read from its own log.
+- `changed`: it wrote there, but the crash shows other values, so something rewrote them afterwards.
+- `near` / `frame`: a patch within 0x100 bytes of the crash address, or of a main-module value on the
+  raw stack. These are candidates only. A raw stack value need not be a return address.
+
+The log has no pid. A session is taken as the crashed process's when it is the last one that started
+before the crash and every byte it wrote lies inside the report's main module, whose load address
+changes from launch to launch. Nothing is replayed and no script is read. With no `bitfix.txt`, or no
+such session, the section is left out. Rolled-over logs (bitfix rolls at 100 MB) are not read.
+
 ## Symbols
 
 The main module's PDB is looked for in two places, in this order:
