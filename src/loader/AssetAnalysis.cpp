@@ -2,6 +2,7 @@
 #include "Triage.h"
 #include "MintfixedContext.h"
 #include "BlueprintRefs.h"
+#include "PakContent.h"
 #include "AnalysisCommon.h"
 
 #include <algorithm>
@@ -23,6 +24,7 @@ using shared::Lower;
 using shared::PathUtf8;
 using shared::ProjectName;
 constexpr std::string_view kMintfixedMarker = "--- mintfixed mod attribution (bpcrash.exe) ---";
+constexpr std::string_view kCompatMarker = "--- blueprint compatibility (bpcrash.exe, from the paks) ---";
 constexpr size_t kMaxReportBytes = 16 * 1024 * 1024;
 constexpr size_t kMaxPaths = 48;
 
@@ -82,7 +84,8 @@ std::map<std::string, Candidate> FindCandidates(const std::string& report, const
         // Do not re-parse our own output (or a prior version of it).
         if (line.starts_with("--- asset overlap") ||
             line.starts_with("--- mintfixed mod attribution") ||
-            line.starts_with("--- blueprint function compatibility")) break;
+            line.starts_with("--- blueprint function compatibility") ||
+            line.starts_with("--- blueprint compatibility")) break;
         const auto first = line.find_first_not_of(" \t");
         if (first == std::string::npos) continue;
         const auto label = std::string_view(line).substr(first);
@@ -357,11 +360,206 @@ std::string AnalyzeMintfixed(const mintfixed::LoadedContext& loaded,
     }
     return out.str();
 }
+
+// Every .pak the game can mount besides its own: Content/Paks, Mods, and the cfg's `paks`.
+std::vector<fs::path> OtherPaks(const fs::path& gameExe, const std::vector<fs::path>& extraPaks) {
+    const fs::path projectDir = shared::ProjectDir(gameExe);
+    std::vector<fs::path> roots{ projectDir / "Content" / "Paks", projectDir / "Mods" };
+    roots.insert(roots.end(), extraPaks.begin(), extraPaks.end());
+    std::error_code ec;
+    const fs::path game = fs::weakly_canonical(shared::VanillaPakPath(gameExe), ec);
+    std::vector<fs::path> paks;
+    std::set<fs::path> seen{ game };
+    for (const auto& root : roots) {
+        std::vector<fs::path> here;
+        if (fs::is_regular_file(root, ec)) here.push_back(root);
+        else if (fs::is_directory(root, ec))
+            for (auto it = fs::recursive_directory_iterator(root, fs::directory_options::skip_permission_denied, ec);
+                 !ec && it != fs::recursive_directory_iterator(); it.increment(ec))
+                if (Lower(PathUtf8(it->path().extension())) == ".pak") here.push_back(it->path());
+        for (const auto& pak : here)
+            if (seen.insert(fs::weakly_canonical(pak, ec)).second) paks.push_back(pak);
+    }
+    return paks;
+}
+
+// The mods of a mintfixed manifest that ship `package`, as "name (integration_order N)". Empty without one.
+std::vector<std::string> ModsShipping(const mintfixed::Context* context, const std::string& package,
+                                      const std::string& project) {
+    std::vector<std::string> names;
+    if (!context) return names;
+    for (const auto& mod : context->installedMods)
+        for (const auto& indexed : mod.archiveIndex.paks)
+            if (std::any_of(indexed.packages.begin(), indexed.packages.end(),
+                            [&](const auto& file) { return shared::PackageKey(file, project) == package; })) {
+                names.push_back(SafeText(mod.name) + " (integration_order " + std::to_string(mod.integrationOrder) + ")");
+                break;
+            }
+    return names;
+}
+
+/*
+What the paks themselves say about two fatals a version mismatch between mods and the game produces. It needs
+nothing but the game's folder; a mintfixed manifest, when one is there, only adds the mods' names.
+
+"Failed to find function F in C": a mod ships its own, older copy of the Blueprint that defines F (C or a
+parent of it), and the game's newer callers find nothing to call. Package names cannot show that, because the
+caller and C are often both the game's own, so this compares bytes. For every game package another pak
+replaces, that copy is searched for F's name and, only when it is absent, the game's copy. "The game's names
+F, the replacement does not" is a stale copy.
+
+"Could not find SuperStruct P to create C": which paks hold a package named C, and whether any holds one
+named P. None means the mod that provides P is missing or from before P existed.
+
+ponytail: `relation` asks only whether C's own package names the stale one, which finds C and its direct
+parent or components. A grandparent reads "not_named_by_target_class" and the verdict stays "probable". Walk
+the export table's SuperIndex if such a report turns up.
+*/
+std::string AnalyzePaks(const std::string& report, const fs::path& gameExe, const std::vector<fs::path>& extraPaks,
+                        const mintfixed::Context* context) {
+    constexpr std::size_t kMaxOverlaid = 20000, kMaxListed = 15;
+    const auto project = ProjectName(gameExe);
+    if (project.empty()) return {};
+    const auto failure = blueprint::ParseFailure(report, project);
+    std::string superName, createdName;
+    for (std::size_t at = 0; at < report.size(); ) {
+        const auto end = report.find('\n', at);
+        const std::string_view line(report.data() + at, (end == std::string::npos ? report.size() : end) - at);
+        if (line.starts_with("assert  : ")) { triage::FatalNames(line, superName, createdName); break; }
+        if (end == std::string::npos) break;
+        at = end + 1;
+    }
+    const bool missingFunction = !failure.functionName.empty();
+    const bool missingSuper = !superName.empty() && superName != createdName;
+    if (!missingFunction && !missingSuper) return {};
+
+    std::ostringstream out;
+    const fs::path gamePak = shared::VanillaPakPath(gameExe);
+    const auto paks = OtherPaks(gameExe, extraPaks);
+    const auto modLines = [&](const std::string& prefix, const std::string& package) {
+        std::size_t index = 0;
+        for (const auto& name : ModsShipping(context, package, project))
+            out << prefix << "mod[" << ++index << "]       : " << name << "\n";
+    };
+
+    if (missingFunction) {
+        out << "failure.function          : " << SafeText(failure.functionName, 128) << "\n";
+        out << "failure.target_class      : " << SafeText(failure.targetClass, 128) << "\n";
+        pak::Reader game(gamePak);
+        if (!game.Ok()) out << "stale_copy.status         : game_pak_unreadable\n";
+        else {
+            std::vector<std::string> gameFiles;
+            for (const auto& [file, entry] : game.Files()) gameFiles.push_back(file);
+            auto targets = blueprint::ClassPathCandidates(gameFiles, failure.targetClass, project);
+            struct Stale { std::string package, relation; fs::path pak; };
+            std::vector<Stale> stale;
+            std::size_t overlaid = 0, notCompared = 0, unreadablePaks = 0;
+            bool capped = false;
+            for (const auto& path : paks) {
+                pak::Reader other(path);
+                if (!other.Ok()) { ++unreadablePaks; continue; }
+                // What the target class's package is as loaded: a replacement's copy, else the game's.
+                std::vector<std::vector<char>> targetBytes;
+                for (const auto& target : targets) {
+                    auto bytes = other.Read(target + ".uasset");
+                    if (bytes.empty()) bytes = game.Read(target + ".uasset");
+                    if (!bytes.empty()) targetBytes.push_back(std::move(bytes));
+                }
+                for (const auto& [file, entry] : other.Files()) {
+                    if (!file.ends_with(".uasset") || !game.Files().contains(file)) continue;
+                    if (++overlaid > kMaxOverlaid) { capped = true; break; }
+                    const auto replacement = other.Read(file);
+                    if (replacement.empty()) { ++notCompared; continue; }
+                    if (pak::HasName(replacement, failure.functionName)) continue;
+                    const auto original = game.Read(file);
+                    if (original.empty()) { ++notCompared; continue; }
+                    if (!pak::HasName(original, failure.functionName)) continue;
+                    Stale hit{ shared::PackageKey(file, project), "not_named_by_target_class", path };
+                    const std::string content = project + "/content/";
+                    if (std::find(targets.begin(), targets.end(), hit.package) != targets.end())
+                        hit.relation = "target_class";
+                    else if (hit.package.starts_with(content)) {
+                        const std::string objectPath = "/Game/" + hit.package.substr(content.size());
+                        if (std::any_of(targetBytes.begin(), targetBytes.end(),
+                                        [&](const auto& bytes) { return pak::HasName(bytes, objectPath); }))
+                            hit.relation = "named_by_target_class";
+                    }
+                    stale.push_back(std::move(hit));
+                }
+            }
+            std::sort(stale.begin(), stale.end(), [](const Stale& a, const Stale& b) {
+                const bool ra = a.relation != "not_named_by_target_class", rb = b.relation != "not_named_by_target_class";
+                return ra != rb ? ra : a.package < b.package;
+            });
+            out << "stale_copy.status         : " << (capped ? "compared_first_20000_only" : "compared") << "\n";
+            out << "stale_copy.paks_searched  : " << paks.size() - unreadablePaks << " of " << paks.size() << "\n";
+            out << "stale_copy.replaced_game_packages : " << (std::min)(overlaid, kMaxOverlaid) << "\n";
+            if (notCompared) out << "stale_copy.not_compared   : " << notCompared << "\n";
+            out << "stale_copy.detected       : " << stale.size() << "\n";
+            bool related = false;
+            for (std::size_t i = 0; i < stale.size(); ++i) {
+                if (i == kMaxListed) { out << "stale_copy.omitted        : " << stale.size() - kMaxListed << "\n"; break; }
+                const auto& hit = stale[i];
+                const auto prefix = "stale_copy[" + std::to_string(i + 1) + "].";
+                related = related || hit.relation != "not_named_by_target_class";
+                out << prefix << "package      : " << SafeText(hit.package, 512) << "\n";
+                out << prefix << "pak          : " << SafeText(PathUtf8(hit.pak), 1024) << "\n";
+                out << prefix << "evidence     : the game's copy names " << SafeText(failure.functionName, 128)
+                    << ", the replacement does not\n";
+                out << prefix << "relation     : " << hit.relation << "\n";
+                modLines(prefix, hit.package);
+            }
+            out << "verdict                   : "
+                << (stale.empty() ? "no_stale_copy_found" : related ? "stale_copy" : "probable_stale_copy") << "\n";
+            if (!stale.empty())
+                out << "          A pak replaces a game Blueprint with a copy from before " << SafeText(failure.functionName, 128)
+                    << " existed.\n          Update or remove the mod that ships the package above.\n";
+        }
+    }
+
+    if (missingSuper) {
+        struct Hit { std::string package; fs::path pak; };
+        std::vector<Hit> children, parents;
+        std::vector<fs::path> all{ gamePak };
+        all.insert(all.end(), paks.begin(), paks.end());
+        for (const auto& path : all) {
+            const auto files = triage::PakFiles(path);
+            for (const auto& package : blueprint::ClassPathCandidates(files, createdName, project)) children.push_back({ package, path });
+            for (const auto& package : blueprint::ClassPathCandidates(files, superName, project)) parents.push_back({ package, path });
+        }
+        // A function's SuperStruct is a function: no package carries either name, and the load triage covers it.
+        if (!children.empty()) {
+            out << "failure.child_class       : " << SafeText(createdName, 128) << "\n";
+            out << "failure.parent_class      : " << SafeText(superName, 128) << "\n";
+            const auto list = [&](const std::string& label, const std::vector<Hit>& hits) {
+                out << label << ".packages" << std::string(17 - label.size(), ' ') << ": " << hits.size() << "\n";
+                for (std::size_t i = 0; i < hits.size() && i < kMaxListed; ++i) {
+                    const auto prefix = label + "[" + std::to_string(i + 1) + "].";
+                    out << prefix << "package      : " << SafeText(hits[i].package, 512) << "\n";
+                    out << prefix << "pak          : " << SafeText(PathUtf8(hits[i].pak), 1024) << "\n";
+                    modLines(prefix, hits[i].package);
+                }
+            };
+            list("child", children);
+            list("parent", parents);
+            if (parents.empty())
+                out << "verdict                   : parent_package_not_installed\n"
+                       "          No pak holds a package named " << SafeText(superName, 128) << ". The mods that ship the child need\n"
+                       "          another mod that provides it: it is missing, disabled, or a version from before that\n"
+                       "          class existed. Install or update that mod.\n";
+            else
+                out << "verdict                   : parent_package_present\n"
+                       "          A package by the parent's name is installed, so child and parent most likely come from\n"
+                       "          different versions. Update the mods that ship them together.\n";
+        }
+    }
+    const std::string body = out.str();
+    return body.empty() ? body : "\n" + std::string(kCompatMarker) + "\n" + body;
+}
 } // namespace
 
 bool AppendTo(const fs::path& report, const fs::path& gameExe,
               const std::vector<fs::path>& extraPaks) {
-    (void)extraPaks;
     std::error_code ec;
     if (!fs::is_regular_file(report, ec) || fs::file_size(report, ec) > kMaxReportBytes || ec)
         return false;
@@ -382,6 +580,13 @@ bool AppendTo(const fs::path& report, const fs::path& gameExe,
                 sections += "\n";
             }
         }
+    }
+    // The pak comparison stands on its own: it runs with or without a mintfixed manifest, which only names the mods.
+    if (body.find(kCompatMarker) == std::string::npos) {
+        mintfixed::LoadedContext loaded;
+        try { loaded = mintfixed::Load(gameExe); } catch (const std::exception&) {}
+        try { sections += AnalyzePaks(body, gameExe, extraPaks, loaded.present && loaded.valid ? &loaded.context : nullptr); }
+        catch (const std::exception&) {}
     }
     if (sections.empty()) return false;
     std::ofstream out(report, std::ios::binary | std::ios::app);

@@ -30,6 +30,7 @@ name pool is enough to catch that.
 #include "../src/loader/FileModifiedUnixMs.h"
 #include "../src/loader/BlueprintRefs.h"
 #include "../src/loader/AnalysisCommon.h"
+#include "../src/loader/PakContent.h"
 #include <nlohmann/json.hpp>
 
 using namespace bpc;
@@ -574,6 +575,174 @@ void TestBlueprintRefs() {
 }
 }
 
+namespace {
+// ---- a v11 pak small enough to write here: one folder, entries stored or in one zlib block of stored deflate.
+struct PakFile { std::string name; std::string data; bool zlib = false; };
+
+template <class T> void Put(std::string& out, T value) { out.append(reinterpret_cast<const char*>(&value), sizeof(T)); }
+void PutFString(std::string& out, const std::string& text)
+{
+    Put<std::int32_t>(out, static_cast<std::int32_t>(text.size() + 1));
+    out += text;
+    out.push_back('\0');
+}
+// A zlib stream holding one stored deflate block: what a compressor emits for data it cannot shrink.
+std::string StoredZlib(const std::string& data)
+{
+    std::string out("\x78\x01\x01", 3);
+    Put<std::uint16_t>(out, static_cast<std::uint16_t>(data.size()));
+    Put<std::uint16_t>(out, static_cast<std::uint16_t>(~data.size()));
+    out += data;
+    Put<std::uint32_t>(out, 0);   // the Adler-32, which the reader does not check
+    return out;
+}
+void WritePak(const std::filesystem::path& path, const std::string& folder, const std::vector<PakFile>& files)
+{
+    std::string pak, encoded, fdi;
+    Put<std::int32_t>(fdi, 1);
+    PutFString(fdi, folder);
+    Put<std::int32_t>(fdi, static_cast<std::int32_t>(files.size()));
+    for (const auto& file : files)
+    {
+        const std::string body = file.zlib ? StoredZlib(file.data) : file.data;
+        PutFString(fdi, file.name);
+        Put<std::int32_t>(fdi, static_cast<std::int32_t>(encoded.size()));
+        // Offset and both sizes fit 32 bits; a zlib entry is method 1, one block.
+        Put<std::uint32_t>(encoded, 0xE0000000u | (file.zlib ? (1u << 23) | (1u << 6) | 32u : 0u));
+        Put<std::uint32_t>(encoded, static_cast<std::uint32_t>(pak.size()));
+        Put<std::uint32_t>(encoded, static_cast<std::uint32_t>(file.data.size()));
+        if (file.zlib) Put<std::uint32_t>(encoded, static_cast<std::uint32_t>(body.size()));
+        pak.append(53 + (file.zlib ? 4 + 16 : 0), '\0');   // the FPakEntry record the data follows
+        pak += body;
+    }
+    const auto fdiOffset = static_cast<std::int64_t>(pak.size());
+    pak += fdi;
+    std::string index;
+    PutFString(index, "../../../");
+    Put<std::int32_t>(index, static_cast<std::int32_t>(files.size()));
+    Put<std::uint64_t>(index, 0);
+    Put<std::int32_t>(index, 0);                           // no path hash index
+    Put<std::int32_t>(index, 1);                           // a full directory index
+    Put<std::int64_t>(index, fdiOffset);
+    Put<std::int64_t>(index, static_cast<std::int64_t>(fdi.size()));
+    index.append(20, '\0');
+    Put<std::int32_t>(index, static_cast<std::int32_t>(encoded.size()));
+    index += encoded;
+    Put<std::int32_t>(index, 0);
+    const auto indexOffset = static_cast<std::int64_t>(pak.size());
+    pak += index;
+    pak.append(17, '\0');                                  // the key GUID and "index not encrypted"
+    pak += "\xE1\x12\x6F\x5A";
+    Put<std::int32_t>(pak, 11);
+    Put<std::int64_t>(pak, indexOffset);
+    Put<std::int64_t>(pak, static_cast<std::int64_t>(index.size()));
+    pak.append(20, '\0');
+    std::string methods(5 * 32, '\0');
+    methods.replace(0, 4, "Zlib");
+    pak += methods;
+    std::ofstream(path, std::ios::binary) << pak;
+}
+
+void TestPakCompatibility()
+{
+    namespace fs = std::filesystem;
+    // zlib.compress of the sentence six times, then bytes 0..63: one fixed-Huffman block with back-references.
+    static const unsigned char packed[] = {
+        0x78,0xda,0x0b,0xc9,0x48,0x55,0x28,0x2c,0xcd,0x4c,0xce,0x56,0x48,0x2a,0xca,0x2f,0xcf,0x53,0x48,0xcb,0xaf,0x50,0xc8,0x2a,
+        0xcd,0x2d,0x28,0x56,0xc8,0x2f,0x4b,0x2d,0x52,0x28,0x01,0x4a,0xe7,0x24,0x56,0x55,0x2a,0xa4,0xe4,0xa7,0xeb,0x29,0x84,0x0c,
+        0x77,0xc5,0x0c,0x8c,0x4c,0xcc,0x2c,0xac,0x6c,0xec,0x1c,0x9c,0x5c,0xdc,0x3c,0xbc,0x7c,0xfc,0x02,0x82,0x42,0xc2,0x22,0xa2,
+        0x62,0xe2,0x12,0x92,0x52,0xd2,0x32,0xb2,0x72,0xf2,0x0a,0x8a,0x4a,0xca,0x2a,0xaa,0x6a,0xea,0x1a,0x9a,0x5a,0xda,0x3a,0xba,
+        0x7a,0xfa,0x06,0x86,0x46,0xc6,0x26,0xa6,0x66,0xe6,0x16,0x96,0x56,0xd6,0x36,0xb6,0x76,0xf6,0x00,0x68,0x97,0x68,0xcb };
+    std::string plain;
+    for (int i = 0; i < 6; ++i) plain += "The quick brown fox jumps over the lazy dog. ";
+    for (int i = 0; i < 64; ++i) plain.push_back(static_cast<char>(i));
+    std::vector<char> out;
+    CHECK(pak::Inflate(reinterpret_cast<const char*>(packed), sizeof(packed), out, plain.size()));
+    CHECK(std::string(out.begin(), out.end()) == plain);
+    out.clear();
+    CHECK(!pak::Inflate(reinterpret_cast<const char*>(packed), sizeof(packed), out, plain.size() - 1));   // past the limit
+    out.clear();
+    CHECK(!pak::Inflate(reinterpret_cast<const char*>(packed), 40, out, plain.size()));                   // cut short
+
+    const auto names = [](std::initializer_list<const char*> list) {
+        std::string table("\xC1\x83\x2A\x9E", 4);
+        for (const char* name : list) PutFString(table, name);
+        return table;
+    };
+    const std::string withFn = names({ "BP_Parent", "NewFn", "ReceiveTick" });
+    CHECK(pak::HasName({ withFn.begin(), withFn.end() }, "newfn"));
+    CHECK(!pak::HasName({ withFn.begin(), withFn.end() }, "NewF"));
+    CHECK(!pak::HasName({ withFn.begin(), withFn.end() }, "Tick"));
+
+    const auto unique = std::chrono::steady_clock::now().time_since_epoch().count();
+    const fs::path temp = fs::temp_directory_path() / ("bpcrash-pakcompat-" + std::to_string(unique));
+    struct Cleanup { fs::path path; ~Cleanup() { std::error_code ec; fs::remove_all(path, ec); } } cleanup{ temp };
+    const fs::path exe = temp / "FSD" / "Binaries" / "Win64" / "FSD-Win64-Shipping.exe";
+    const fs::path paks = temp / "FSD" / "Content" / "Paks";
+    fs::create_directories(exe.parent_path());
+    fs::create_directories(paks);
+    { std::ofstream(exe) << "test"; }
+
+    // The game: a parent that has NewFn (compressed), the child that derives from it, and a caller.
+    WritePak(paks / "FSD-WindowsNoEditor.pak", "FSD/Content/A/", {
+        { "BP_Parent.uasset", withFn, true },
+        { "BP_Child.uasset", names({ "BP_Child", "/Game/A/BP_Parent", "BP_Parent_C" }) },
+        { "BP_Caller.uasset", names({ "BP_Caller", "NewFn" }), true },
+        { "BP_Other.uasset", names({ "BP_Other", "NewFn" }) } });
+    // A mod: the parent from before NewFn, an unrelated game package that also lost it, a current copy of the
+    // caller (harmless), and a manifest whose parent no pak holds.
+    WritePak(paks / "Old_P.pak", "FSD/Content/A/", {
+        { "BP_Parent.uasset", names({ "BP_Parent", "ReceiveTick" }) },
+        { "BP_Other.uasset", names({ "BP_Other" }) },
+        { "BP_Caller.uasset", names({ "BP_Caller", "NewFn" }) },
+        { "EmmManifest.uasset", names({ "EmmManifest", "ModManifest_C" }) } });
+
+    pak::Reader game(paks / "FSD-WindowsNoEditor.pak");
+    CHECK(game.Ok() && game.Files().size() == 4);
+    const auto parent = game.Read("fsd/content/a/bp_parent.uasset");
+    CHECK(std::string(parent.begin(), parent.end()) == withFn);
+    CHECK(game.Read("fsd/content/a/missing.uasset").empty());
+
+    const auto analyse = [&](const char* name, const char* assertLine) {
+        const fs::path report = temp / name;
+        { std::ofstream(report) << assertLine; }
+        CHECK(triage::AppendTo(report, exe, {}));
+        CHECK(triage::AppendTo(report, exe, {}));   // a second pass adds nothing
+        std::ifstream in(report);
+        return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    };
+    const auto has = [](const std::string& text, std::string_view piece) { return text.find(piece) != std::string::npos; };
+
+    // No mintfixed manifest anywhere: the paks alone name the stale copy.
+    const std::string stale = analyse("stale.txt",
+        "assert  : LowLevelFatalError [File:Unknown] [Line: 1334]  Failed to find function NewFn in BP_Child_C "
+        "/Game/Maps/LVL.LVL:PersistentLevel.BP_Child_C_2147411924\n"
+        "#0  /Game/A/BP_Caller.BP_Caller_C:ExecuteUbergraph_BP_Caller\n");
+    CHECK(has(stale, "--- blueprint compatibility (bpcrash.exe, from the paks) ---"));
+    CHECK(!has(stale, "--- mintfixed mod attribution"));
+    CHECK(has(stale, "stale_copy.replaced_game_packages : 3"));
+    CHECK(has(stale, "stale_copy.detected       : 2"));
+    CHECK(has(stale, "stale_copy[1].package      : fsd/content/a/bp_parent"));
+    CHECK(has(stale, "stale_copy[1].relation     : named_by_target_class"));
+    CHECK(has(stale, "stale_copy[2].package      : fsd/content/a/bp_other"));
+    CHECK(has(stale, "stale_copy[2].relation     : not_named_by_target_class"));
+    CHECK(has(stale, "Old_P.pak"));
+    CHECK(has(stale, "verdict                   : stale_copy\n"));
+    CHECK(stale.find("--- blueprint compatibility") == stale.rfind("--- blueprint compatibility"));
+
+    const std::string orphan = analyse("orphan.txt",
+        "assert  : LowLevelFatalError [File:Unknown] [Line: 3159]  Could not find SuperStruct ModManifest_C to create EmmManifest_C     \n");
+    CHECK(has(orphan, "failure.child_class       : EmmManifest_C"));
+    CHECK(has(orphan, "child[1].package      : fsd/content/a/emmmanifest"));
+    CHECK(has(orphan, "parent.packages           : 0"));
+    CHECK(has(orphan, "verdict                   : parent_package_not_installed"));
+
+    // Neither fatal: no section.
+    const std::string plainCrash = analyse("plain.txt", "assert  : Assertion failed: x\n");
+    CHECK(!has(plainCrash, "--- blueprint compatibility"));
+}
+}
+
 int main()
 {
     TestBlueprintRefs();
@@ -585,6 +754,7 @@ int main()
     TestSections();
     TestTriage();
     TestMintfixedContext();
+    TestPakCompatibility();
     if (g_fails) { std::printf("%d CHECK(s) FAILED\n", g_fails); return 1; }
     std::printf("all ok\n");
     return 0;
