@@ -78,7 +78,7 @@ target_compile_definitions(BPCrashHandler PRIVATE PSAPI_VERSION=2)
 # Picked up by version.rc as well as the C++: the DLL must not claim to be bpcrash.exe.
 target_compile_definitions(BPCrashHandler PRIVATE BPC_DLL)
 
-add_executable(bpcrash src/loader/main.cpp src/loader/Triage.cpp src/loader/AssetAnalysis.cpp src/loader/MintfixedContext.cpp src/loader/BlueprintRefs.cpp src/version.rc)
+add_executable(bpcrash src/loader/main.cpp src/loader/Triage.cpp src/loader/AssetAnalysis.cpp src/loader/MintfixedContext.cpp src/loader/BlueprintRefs.cpp src/loader/PakContent.cpp src/version.rc)
 set_target_properties(bpcrash PROPERTIES OUTPUT_NAME "bpcrash")
 add_dependencies(bpcrash BPCrashHandler)
 target_link_libraries(bpcrash PRIVATE nlohmann_json::nlohmann_json)
@@ -115,7 +115,7 @@ configure_file(bpcrash.cfg ${CMAKE_BINARY_DIR}/bpcrash.cfg COPYONLY)
 add_executable(report_selection_test tests/report_selection.cpp)
 
 # Pure decoders only, no game required.
-add_executable(selftest tests/selftest.cpp src/dll/Symbols.cpp src/dll/Platform_Win32.cpp src/loader/Triage.cpp src/loader/AssetAnalysis.cpp src/loader/MintfixedContext.cpp src/loader/BlueprintRefs.cpp)
+add_executable(selftest tests/selftest.cpp src/dll/Symbols.cpp src/dll/Platform_Win32.cpp src/loader/Triage.cpp src/loader/AssetAnalysis.cpp src/loader/MintfixedContext.cpp src/loader/BlueprintRefs.cpp src/loader/PakContent.cpp)
 target_include_directories(selftest PRIVATE ${minhook_SOURCE_DIR}/include)
 target_link_libraries(selftest PRIVATE nlohmann_json::nlohmann_json)
 target_compile_definitions(selftest PRIVATE PSAPI_VERSION=2)

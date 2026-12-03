@@ -251,6 +251,35 @@ into one pak (MINT's `mods_P.pak`) makes that pak the answer; point `paks` at th
 name the mod. `bpcrash.exe --triage <report.txt> <path to the game exe>` runs the same triage on a
 report by hand, for `--once` and Linux, where nothing is watching when the game exits.
 
+Two fatals get a second section, read from the paks alone (no log, no mod manager needed):
+
+```
+--- blueprint compatibility (bpcrash.exe, from the paks) ---
+failure.function          : SetExecutionerOverlay
+failure.target_class      : BP_NavigatorCharacter_C
+stale_copy.replaced_game_packages : 1567
+stale_copy.detected       : 1
+stale_copy[1].package      : fsd/content/character/bp_playercharacter
+stale_copy[1].pak          : ...\FSD\Content\Paks\mods_P.pak
+stale_copy[1].evidence     : the game's copy names SetExecutionerOverlay, the replacement does not
+stale_copy[1].relation     : named_by_target_class
+verdict                   : stale_copy
+```
+
+- **`Failed to find function F in C`.** A mod that ships its own copy of a game Blueprint keeps the old one
+  after a game update, and the game's newer code calls a function that copy never had. For every game
+  package another pak replaces, the replacement is searched for `F`'s name and, when it is absent, the
+  game's copy: "the game's names it, the replacement does not" is the stale copy. `relation` says whether
+  `C`'s own package names it (`C` itself, its parent or a component); a hit `C` does not name leaves the
+  verdict at `probable_stale_copy`.
+- **`Could not find SuperStruct P to create C`**, also when the log gives the load triage nothing: the paks
+  holding a package named `C`, and those holding one named `P`. None for `P` is
+  `parent_package_not_installed`: the mod that provides it is missing, or older than that class.
+
+It reads v10/v11 paks with stored or zlib entries, which covers the game's pak on UE 4.25-4.27 and MINT's.
+With a mintfixed `crash_context.json` beside the reporter each package also lists the mods that ship it;
+without one the pak is the answer.
+
 ## Symbols
 
 The main module's PDB is looked for in two places, in this order:
