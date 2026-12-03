@@ -26,6 +26,7 @@ name pool is enough to catch that.
 #include "../src/dll/Ue.h"
 #include "../src/loader/Triage.h"
 #include "../src/loader/AssetAnalysis.h"
+#include "../src/loader/Bitfix.h"
 #include "../src/loader/MintfixedContext.h"
 #include "../src/loader/FileModifiedUnixMs.h"
 #include "../src/loader/BlueprintRefs.h"
@@ -743,8 +744,79 @@ void TestPakCompatibility()
 }
 }
 
+/* The bitfix section: a session is tied to the crash by the module's load address, a patched byte
+   the report still shows is "observed", and a patch that is only close by is a candidate. */
+void TestBitfix()
+{
+    const auto log = [](const char* base) {
+        const std::string b = base;
+        return std::vector<std::string>{
+            "2026-11-15 18:00:31.878541500 [INFO] <bitfix:24>:bitfix v0.1.0-7cd8ee9 loaded",
+            "2026-11-15 18:00:31.901697300 [INFO] <bitfix:291>:calling patcher cap/1: on " + b + "1000",
+            "2026-11-15 18:00:31.901714700 [INFO] <bitfix:142>:writing 75 to " + b + "1001",
+            "2026-11-15 18:00:31.901714800 [INFO] <bitfix:142>:writing 90 to " + b + "1002",
+            "2026-11-15 18:00:31.901800000 [INFO] <bitfix:291>:calling patcher late/fix: on " + b + "1002",
+            "2026-11-15 18:00:31.901800100 [INFO] <bitfix:142>:writing CC to " + b + "1002",
+            "2026-11-15 18:00:31.901900000 [INFO] <bitfix:291>:calling patcher pool/1: on " + b + "5000",
+            "2026-11-15 18:00:31.901900100 [INFO] <bitfix:142>:writing 00 to " + b + "5010",
+            "2026-11-15 18:00:31.902000000 [INFO] <bitfix:291>:calling patcher far/1: on " + b + "9000",
+            "2026-11-15 18:00:31.902000100 [INFO] <bitfix:142>:writing 00 to " + b + "9000",
+            "2026-11-15 18:00:31.902662600 [INFO] <bitfix:80>:done executing",
+        };
+    };
+    const auto report = [](const char* rip, const char* bytes) {
+        return std::vector<std::string>{
+            "time    : 2026-11-15 18:20:46",
+            "--- native context ---",
+            "module  : 0x00007FF700000000  size 0x10000",
+            std::string("rip     : 0x00007FF70000") + rip + "  (+0x" + rip + ")",
+            std::string("bytes   : ") + bytes,
+            "stack   : (raw fallback -- read the call stack below instead)",
+            "          +2000 +5000 +0",
+            "",
+        };
+    };
+    const char* at = "41 75 CC 18 7D 13 48 6B C8 58 49 8B 40 10 48 8B";
+
+    // On the patch: `cap` wrote 0x75 and it is still there; its 0x90 was overwritten by `late`, whose 0xCC is.
+    std::string s = bitfix::Section(report("1000", at), log("7FF70000"));
+    CHECK(s.find("session : 2026-11-15 18:00:31  bitfix v0.1.0-7cd8ee9, 4 patches ran, 4 bytes written") != std::string::npos);
+    CHECK(s.find("observed: cap/1 wrote 1 of the 16 bytes") != std::string::npos);
+    CHECK(s.find("observed: late/fix wrote 1 of the 16 bytes") != std::string::npos);
+    CHECK(s.find("frame   : pool/1 patched +0x5010, beside stack entry 1 (+0x5000)") != std::string::npos);
+    CHECK(s.find("far/1") == std::string::npos);
+    CHECK(s.find("verdict : the crash is on code a bitfix script rewrote") != std::string::npos);
+
+    // Same address, but the crash shows the original bytes: written, not observed.
+    s = bitfix::Section(report("1000", "41 74 40 18"), log("7FF70000"));
+    CHECK(s.find("observed:") == std::string::npos);
+    CHECK(s.find("changed : cap/1 wrote 1 of the bytes") != std::string::npos);
+
+    // Next to a patch is a candidate, and away from all of them is a clean bill.
+    s = bitfix::Section(report("1080", at), log("7FF70000"));
+    CHECK(s.find("near    : cap/1 patched +0x1001, 0x7F bytes from the crash address") != std::string::npos);
+    CHECK(s.find("candidates, not causes") != std::string::npos);
+    auto quiet = report("3000", at);
+    quiet[6] = "          +2000 +0";
+    CHECK(bitfix::Section(quiet, log("7FF70000")).find("verdict : no bitfix patch is at or near") != std::string::npos);
+
+    // A session at another load address, or one that started after the crash, is another process's.
+    CHECK(bitfix::Section(report("1000", at), log("7FF60000")).empty());
+    auto later = log("7FF70000");
+    for (auto& line : later) line.replace(0, 10, "2026-11-16");
+    CHECK(bitfix::Section(report("1000", at), later).empty());
+    // And a newer session that wrote nothing means the older one's patches were gone by then.
+    auto idle = log("7FF70000");
+    idle.push_back("2026-11-15 18:10:00.000000000 [INFO] <bitfix:24>:bitfix v0.1.0-7cd8ee9 loaded");
+    CHECK(bitfix::Section(report("1000", at), idle).empty());
+    // No native context, no section.
+    CHECK(bitfix::Section({ "time    : 2026-11-15 18:20:46" }, log("7FF70000")).empty());
+    std::printf("bitfix ok\n");
+}
+
 int main()
 {
+    TestBitfix();
     TestBlueprintRefs();
     TestNames();
     TestPattern();

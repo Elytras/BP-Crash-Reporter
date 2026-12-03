@@ -1,5 +1,6 @@
 #include "Triage.h"
 #include "AssetAnalysis.h"
+#include "Bitfix.h"
 #include "AnalysisCommon.h"
 #include "ReportSelection.h"
 
@@ -325,6 +326,7 @@ namespace bpc::triage
             if (!out) return false;
         }
         (void)bpc::analysis::AppendTo(report, gameExe, extraPaks);
+        (void)bpc::bitfix::AppendTo(report, gameExe);
         return true;
     }
 
