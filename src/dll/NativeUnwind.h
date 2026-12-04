@@ -9,6 +9,10 @@ namespace bpc::native_unwind
     constexpr int kMaxFrames = 40;
     constexpr Address kSlot = 8; // Windows x64 stack slot, independent of the test host.
 
+    // Allow room for the initial thread frame below StackBase, but do not treat
+    // a zero return address deep in the stack as evidence of a complete walk.
+    constexpr Address kStackEndSlack = 0x1000;
+
     struct Bounds
     {
         Address low, high; // [low, high)
@@ -81,7 +85,7 @@ namespace bpc::native_unwind
         case Stop::UnwindFailed:      return "OS unwinder failed";
         case Stop::InvalidCallerStack:return "invalid caller stack pointer";
         case Stop::InvalidCallerPc:   return "caller PC not executable";
-        case Stop::AmbiguousZero:     return "zero caller PC after speculative unwind";
+        case Stop::AmbiguousZero:     return "zero caller PC without sufficient evidence of stack end";
         case Stop::StackEnd:          return "zero caller PC; end of stack";
         case Stop::FrameLimit:        return "frame limit reached; trace truncated";
         }
@@ -127,10 +131,13 @@ namespace bpc::native_unwind
             if (step.kind == Kind::AssumedLeaf) result.speculative = true;
             if (!cx.Rip)
             {
-                // A thread's initial frame can end below StackBase. A validated metadata
-                // step returning zero terminates a clean walk, but an assumed leaf taints
-                // every dependent frame and must not suppress the fallback scanner.
-                result.stop = step.kind == Kind::Metadata && !result.speculative
+                // Progress above guarantees RSP <= high, so this subtraction is safe.
+                // Near StackBase, zero is a plausible thread root; deeper down it may be
+                // a corrupted return slot. A zero from the very first step is also
+                // inconclusive: no caller was recovered. Speculative paths always
+                // retain the scanner.
+                result.stop = step.kind == Kind::Metadata && !result.speculative &&
+                              result.count > 1 && bounds.high - cx.Rsp <= kStackEndSlack
                     ? Stop::StackEnd : Stop::AmbiguousZero;
                 return;
             }
