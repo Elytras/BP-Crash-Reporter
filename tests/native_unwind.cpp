@@ -81,9 +81,37 @@ namespace
         CHECK(belowBase.used == 3 && !belowBase.wrongFirst);
         CHECK(result.count == 3 && result.stop == Stop::StackEnd && !result.NeedsFallback());
 
+        // The original one-page fixture cannot exercise a zero more than a page
+        // below StackBase. Use a larger stack for corrupted-return-slot regressions.
+        constexpr nu::Bounds wideBounds{0x1000, 0x3000};
         Fake earlyZero{{{0, 0x1120}}};
-        nu::Walk(original, bounds, earlyZero, result);
-        CHECK(result.count == 1 && result.stop == Stop::StackEnd && !result.NeedsFallback());
+        nu::Walk(original, wideBounds, earlyZero, result);
+        CHECK(result.count == 1 && !result.speculative && result.stop == Stop::AmbiguousZero && result.NeedsFallback());
+
+        // A corrupted return slot can also be close to StackBase. Do not suppress
+        // fallback when the first unwind step yields zero, even at the boundary.
+        for (Address remaining : {Address{0}, Address{0x10}, Address{0x1000}})
+        {
+            Fake firstZero{{{0, wideBounds.high - remaining}}};
+            nu::Walk(original, wideBounds, firstZero, result);
+            CHECK(result.count == 1 && !result.speculative && result.stop == Stop::AmbiguousZero && result.NeedsFallback());
+        }
+
+        // Check real-world thread-root offsets and both sides of the inclusive limit.
+        for (Address remaining : {Address{0}, Address{0x10}, Address{0x3c0}, Address{0x5f0}, Address{0x1000}})
+        {
+            Fake nearRoot{{{0x10200, 0x1120}, {0x10300, 0x1200}, {0, wideBounds.high - remaining}}};
+            nu::Walk(original, wideBounds, nearRoot, result);
+            CHECK(result.count == 3 && !result.speculative && result.stop == Stop::StackEnd && !result.NeedsFallback());
+        }
+        Fake deepZero{{{0x10200, 0x1120}, {0x10300, 0x1200}, {0, 0x1ff8}}};
+        nu::Walk(original, wideBounds, deepZero, result);
+        CHECK(result.count == 3 && !result.speculative && result.stop == Stop::AmbiguousZero && result.NeedsFallback());
+        CHECK(result.frames[2].pc == 0x10300);
+
+        Fake speculativeRoot{{{0x10200, 0x1128, {Stop::Continue, Kind::AssumedLeaf, true}}, {0, 0x2000}}};
+        nu::Walk(original, wideBounds, speculativeRoot, result);
+        CHECK(result.count == 2 && result.speculative && result.stop == Stop::AmbiguousZero && result.NeedsFallback());
 
         Fake assumedZero{{{0, 0x1120, {Stop::Continue, Kind::AssumedLeaf, true}}}};
         nu::Walk(original, bounds, assumedZero, result);
