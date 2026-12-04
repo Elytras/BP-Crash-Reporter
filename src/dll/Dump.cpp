@@ -9,6 +9,7 @@
 #include "Endpoint.h"
 #include "Interceptor.h"
 #include "NamePool.h"
+#include "NativeUnwindWin32.h"
 #include "PendingCall.h"
 #include "Platform.h"
 #include "Symbols.h"
@@ -245,17 +246,85 @@ namespace
         return false;
     }
 
+    namespace nu = bpc::native_unwind;
+    nu::Win32 g_unwindApi;
+    // WriteReport is serialized by g_inHandler (including WriteNow). Keep this fixed-size
+    // scratch off the faulting thread's stack, particularly for stack-overflow reports.
+    nu::Result g_nativeWalk;
+
+    __declspec(noinline) void CaptureNativeUnwind(EXCEPTION_POINTERS* ep)
+    {
+        if (!g_unwindApi.Ready())
+        {
+            g_nativeWalk.stop = nu::Stop::ApiUnavailable;
+            return;
+        }
+        constexpr DWORD required = CONTEXT_CONTROL | CONTEXT_INTEGER;
+        if ((ep->ContextRecord->ContextFlags & required) != required)
+        {
+            g_nativeWalk.stop = nu::Stop::IncompleteContext;
+            return;
+        }
+        nu::Walk(*ep->ContextRecord, nu::Win32::CurrentBounds(), g_unwindApi, g_nativeWalk);
+    }
+
+    void DumpRawUnwind(EXCEPTION_POINTERS* ep)
+    {
+        // Independent SEH boundary: an unwinder fault must not suppress the legacy scan or
+        // Blueprint diagnostics. The raw report was already flushed before this stage.
+        if (!ep || !ep->ContextRecord) return;
+        if (ep->ExceptionRecord && ep->ExceptionRecord->ExceptionCode == EXCEPTION_STACK_OVERFLOW)
+            g_nativeWalk.stop = nu::Stop::StackOverflow;
+        else
+        {
+            // Do not enter the noinline helper (and allocate its CONTEXT copies) on overflow.
+            __try { CaptureNativeUnwind(ep); }
+            __except (EXCEPTION_EXECUTE_HANDLER) { g_nativeWalk.stop = nu::Stop::Faulted; }
+        }
+        Add("--- native call stack (x64 metadata unwind, raw) ---\n");
+        for (int i = 0; i < g_nativeWalk.count; ++i)
+        {
+            const auto& f = g_nativeWalk.frames[i];
+            Add("  %2d  pc=0x%016llX  rsp=0x%016llX  [%s]\n", i,
+                static_cast<unsigned long long>(f.pc), static_cast<unsigned long long>(f.sp), nu::Label(f));
+        }
+        Add("  (%s%s)\n\n", nu::Reason(g_nativeWalk.stop),
+            g_nativeWalk.NeedsFallback() ? "; heuristic fallback requested" : "");
+    }
+
+    bool TryResolve(const void* pc, char* line, size_t cap)
+    {
+        __try { return sym::Resolve(pc, line, cap); }
+        __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+    }
+
     void DumpSymbols(EXCEPTION_POINTERS* ep)
     {
-        sym::Refresh();   // pick up anything injected after we loaded
-
         char line[768];
         if (ep && ep->ContextRecord)
         {
             const auto* cx = ep->ContextRecord;
-            if (sym::Resolve(reinterpret_cast<void*>(cx->Rip), line, sizeof(line)))
+            if (TryResolve(reinterpret_cast<void*>(cx->Rip), line, sizeof(line)))
                 Add("--- faulting instruction ---\n%s\n\n", line);
 
+            if (g_nativeWalk.count)
+            {
+                Add("--- native call stack (x64 metadata unwind) ---\n");
+                for (int i = 0; i < g_nativeWalk.count; ++i)
+                {
+                    const auto& f = g_nativeWalk.frames[i];
+                    if (!TryResolve(reinterpret_cast<const void*>(f.symbolPc), line, sizeof(line)))
+                        ::sprintf_s(line, "0x%016llX", static_cast<unsigned long long>(f.symbolPc));
+                    Add("  %2d  %s  [pc=0x%016llX; rsp=0x%016llX; symbol_pc=0x%016llX; %s]\n", i, line,
+                        static_cast<unsigned long long>(f.pc), static_cast<unsigned long long>(f.sp),
+                        static_cast<unsigned long long>(f.symbolPc), nu::Label(f));
+                }
+                Add("\n");
+            }
+            if (!g_nativeWalk.NeedsFallback()) return;
+
+            // Keep the original scanner and its heading. It starts at the exception RSP,
+            // not a possibly corrupt partial unwind, and its results are never merged.
             Add("--- native call stack (probable return addresses, any module) ---\n");
             const auto* sp = reinterpret_cast<const uintptr_t*>(cx->Rsp);
             int shown = 0;
@@ -267,7 +336,7 @@ namespace
                 if (v == last) continue;                                    // repeated slot
                 if (!plat::IsExecutable(reinterpret_cast<void*>(v))) continue;
                 if (!AfterCall(reinterpret_cast<const uint8_t*>(v))) continue;
-                if (!sym::Resolve(reinterpret_cast<void*>(v), line, sizeof(line))) continue;
+                if (!TryResolve(reinterpret_cast<void*>(v), line, sizeof(line))) continue;
                 last = v;
                 Add("  %2d  %s\n", shown, line);
                 ++shown;
@@ -635,7 +704,22 @@ namespace
             DumpNative(ep);
             Flush();             // pass 1 is on disk before anything risky runs
 
-            __try { DumpModules(); DumpSymbols(ep); }
+            // Capture and flush the actual PCs before entering DbgHelp. It is optional,
+            // allocates, and can itself fail when the process is already corrupted.
+            g_nativeWalk.Reset();
+            __try { DumpRawUnwind(ep); }
+            __except (EXCEPTION_EXECUTE_HANDLER)
+            {
+                g_nativeWalk.stop = nu::Stop::Faulted;
+                Add("<raw unwind pass faulted>\n");
+            }
+            Flush();
+
+            __try { DumpModules(); }
+            __except (EXCEPTION_EXECUTE_HANDLER) { Add("<module pass faulted>\n"); }
+            __try { sym::Refresh(); }
+            __except (EXCEPTION_EXECUTE_HANDLER) { Add("<symbol refresh faulted>\n"); }
+            __try { DumpSymbols(ep); }
             __except (EXCEPTION_EXECUTE_HANDLER) { Add("<symbol pass faulted>\n"); }
             Flush();
 
@@ -724,7 +808,13 @@ void bpc::dump::Breadcrumb(const char* phase)
 
 void bpc::dump::Arm()
 {
-    if (!g_veh) g_veh = ::AddVectoredExceptionHandler(1, &Handler);
+    if (!g_veh)
+    {
+        // Bind before the VEH is installed; never resolve exports under a crashing thread.
+        __try { g_unwindApi.Init(&AfterCall); }
+        __except (EXCEPTION_EXECUTE_HANDLER) { g_unwindApi = {}; }
+        g_veh = ::AddVectoredExceptionHandler(1, &Handler);
+    }
 }
 
 void bpc::dump::WriteNow(const char* reason)
