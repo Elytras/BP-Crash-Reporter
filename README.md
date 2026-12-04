@@ -423,6 +423,11 @@ folder and send a false-positive report to whichever vendor is blocking you.
 
 ## Build
 
+The release version is set in `project()` in `CMakeLists.txt`. Update it to match the release
+tag before building release binaries. The `version :` line in a crash report or startup self-test
+identifies the DLL that captured it; the Windows file/product version metadata uses the same
+version with a fourth component of zero.
+
 ### On Windows
 
 ```bash
