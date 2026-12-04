@@ -1,5 +1,6 @@
 cmake_minimum_required(VERSION 3.21)
-project(BPCrashHandler CXX C RC)
+# Release version (major.minor.patch); update it when tagging a release.
+project(BPCrashHandler VERSION 1.6.0 LANGUAGES CXX C RC)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -47,6 +48,11 @@ FetchContent_Declare(nlohmann_json
     DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
 FetchContent_MakeAvailable(nlohmann_json)
 
+# Generate the resource itself so a version change recompiles it even on toolchains
+# that do not track resource-header dependencies.
+set(BPC_VERSION_RC "${CMAKE_CURRENT_BINARY_DIR}/bpc_version.rc")
+configure_file(src/version.rc.in "${BPC_VERSION_RC}" @ONLY)
+
 # v1.3.3 ships no CMakeLists, so its five C files are compiled straight into the DLL.
 file(GLOB MINHOOK_SRC ${minhook_SOURCE_DIR}/src/*.c ${minhook_SOURCE_DIR}/src/hde/*.c)
 
@@ -57,7 +63,7 @@ add_library(BPCrashHandler SHARED
     src/dll/Dump.cpp
     src/dll/Symbols.cpp
     src/dll/Platform_Win32.cpp
-    src/version.rc
+    "${BPC_VERSION_RC}"
     ${MINHOOK_SRC})
 set_target_properties(BPCrashHandler PROPERTIES OUTPUT_NAME "bpcrash")
 # The mingw/GNU toolchain's default shared-library prefix is "lib" (a Linux .so convention);
@@ -77,8 +83,11 @@ endif()
 target_compile_definitions(BPCrashHandler PRIVATE PSAPI_VERSION=2)
 # Picked up by version.rc as well as the C++: the DLL must not claim to be bpcrash.exe.
 target_compile_definitions(BPCrashHandler PRIVATE BPC_DLL)
+# The report identifies the injected DLL, not the loader that may triage it later.
+target_compile_definitions(BPCrashHandler PRIVATE
+    $<$<COMPILE_LANGUAGE:CXX>:BPC_REPORTER_VERSION="${PROJECT_VERSION}">)
 
-add_executable(bpcrash src/loader/main.cpp src/loader/Triage.cpp src/loader/Bitfix.cpp src/loader/AssetAnalysis.cpp src/loader/MintfixedContext.cpp src/loader/BlueprintRefs.cpp src/loader/PakContent.cpp src/version.rc)
+add_executable(bpcrash src/loader/main.cpp src/loader/Triage.cpp src/loader/Bitfix.cpp src/loader/AssetAnalysis.cpp src/loader/MintfixedContext.cpp src/loader/BlueprintRefs.cpp src/loader/PakContent.cpp "${BPC_VERSION_RC}")
 set_target_properties(bpcrash PROPERTIES OUTPUT_NAME "bpcrash")
 add_dependencies(bpcrash BPCrashHandler)
 target_link_libraries(bpcrash PRIVATE nlohmann_json::nlohmann_json)

@@ -87,8 +87,9 @@ namespace
         Add("=== BPCrashHandler report ===\n");
         Add("reason  : %s\n", reason);
         Add("pid     : %lu   thread: %lu\n", ::GetCurrentProcessId(), ::GetCurrentThreadId());
-        Add("time    : %04d-%02d-%02d %02d:%02d:%02d\n\n",
+        Add("time    : %04d-%02d-%02d %02d:%02d:%02d\n",
             st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+        Add("version : %s\n\n", BPC_REPORTER_VERSION);
         Add("%s\n\n", sym::Status());
         Add("--- endpoint self-test ---\n%s\n", endpoint::Report().c_str());
         return true;
