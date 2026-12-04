@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.21)
 # Release version (major.minor.patch); update it when tagging a release.
-project(BPCrashHandler VERSION 1.6.0 LANGUAGES CXX C RC)
+project(BPCrashHandler VERSION 1.7.0 LANGUAGES CXX C RC)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
