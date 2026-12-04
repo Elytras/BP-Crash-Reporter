@@ -81,8 +81,8 @@ namespace bpc::native_unwind
         case Stop::UnwindFailed:      return "OS unwinder failed";
         case Stop::InvalidCallerStack:return "invalid caller stack pointer";
         case Stop::InvalidCallerPc:   return "caller PC not executable";
-        case Stop::AmbiguousZero:     return "zero caller PC before stack boundary";
-        case Stop::StackEnd:          return "zero caller PC at stack boundary";
+        case Stop::AmbiguousZero:     return "zero caller PC after speculative unwind";
+        case Stop::StackEnd:          return "zero caller PC; end of stack";
         case Stop::FrameLimit:        return "frame limit reached; trace truncated";
         }
         return "unknown";
@@ -127,7 +127,11 @@ namespace bpc::native_unwind
             if (step.kind == Kind::AssumedLeaf) result.speculative = true;
             if (!cx.Rip)
             {
-                result.stop = cx.Rsp == bounds.high ? Stop::StackEnd : Stop::AmbiguousZero;
+                // A thread's initial frame can end below StackBase. A validated metadata
+                // step returning zero terminates a clean walk, but an assumed leaf taints
+                // every dependent frame and must not suppress the fallback scanner.
+                result.stop = step.kind == Kind::Metadata && !result.speculative
+                    ? Stop::StackEnd : Stop::AmbiguousZero;
                 return;
             }
             if (!bounds.Slot(cx.Rsp) || !backend.ReadableSlot(cx.Rsp))

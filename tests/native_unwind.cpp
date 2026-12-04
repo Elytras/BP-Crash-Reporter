@@ -76,9 +76,25 @@ namespace
         CHECK(result.frames[1].pc == 0x10200 && result.frames[1].symbolPc == 0x101ff);
         CHECK(result.frames[2].sp == 0x1200);
 
+        Fake belowBase{{{0x10200, 0x1120}, {0x10300, 0x1200}, {0, 0x1ff0}}};
+        nu::Walk(original, bounds, belowBase, result);
+        CHECK(belowBase.used == 3 && !belowBase.wrongFirst);
+        CHECK(result.count == 3 && result.stop == Stop::StackEnd && !result.NeedsFallback());
+
         Fake earlyZero{{{0, 0x1120}}};
         nu::Walk(original, bounds, earlyZero, result);
-        CHECK(result.count == 1 && result.stop == Stop::AmbiguousZero && result.NeedsFallback());
+        CHECK(result.count == 1 && result.stop == Stop::StackEnd && !result.NeedsFallback());
+
+        Fake assumedZero{{{0, 0x1120, {Stop::Continue, Kind::AssumedLeaf, true}}}};
+        nu::Walk(original, bounds, assumedZero, result);
+        CHECK(result.count == 1 && result.speculative && result.stop == Stop::AmbiguousZero && result.NeedsFallback());
+
+        for (Address badSp : {Address{0x1100}, Address{0x10f8}, Address{0x1121}, Address{0x2008}})
+        {
+            Fake badZero{{{0, badSp}}};
+            nu::Walk(original, bounds, badZero, result);
+            CHECK(result.count == 1 && result.stop == Stop::InvalidCallerStack && result.NeedsFallback());
+        }
 
         for (const auto why : {Stop::MissingMetadata, Stop::InvalidMetadata, Stop::AmbiguousBoundary, Stop::UnwindFailed})
         {
@@ -109,13 +125,19 @@ namespace
         Fake leaf{{{0x10200, 0x1120}, {0x10300, 0x1128, {Stop::Continue, Kind::AssumedLeaf, true}},
                    {0x10400, 0x1200}, {0, 0x2000}}};
         nu::Walk(original, bounds, leaf, result);
-        CHECK(result.count == 4 && result.stop == Stop::StackEnd && result.NeedsFallback());
+        CHECK(result.count == 4 && result.stop == Stop::AmbiguousZero && result.NeedsFallback());
         CHECK(!result.frames[1].speculative && result.frames[2].speculative && result.frames[3].speculative);
         CHECK(result.frames[2].kind == Kind::AssumedLeaf && result.frames[3].kind == Kind::Metadata);
         CHECK(std::strstr(nu::Label(result.frames[3]), "speculative") != nullptr);
-        Fake unknownPc{{{0x10200, 0x1120, {Stop::Continue, Kind::Metadata, false}}, {0, 0x2000}}};
+        leaf.actions.back().sp = 0x1ff0;
+        leaf.used = 0;
+        nu::Walk(original, bounds, leaf, result);
+        CHECK(result.count == 4 && result.speculative && result.stop == Stop::AmbiguousZero && result.NeedsFallback());
+        Fake unknownPc{{{0x10200, 0x1120, {Stop::Continue, Kind::Metadata, false}},
+                        {0, 0x1ff0, {Stop::Continue, Kind::Metadata, false}}}};
         nu::Walk(original, bounds, unknownPc, result);
         CHECK(!result.speculative && result.frames[1].symbolPc == result.frames[1].pc);
+        CHECK(result.count == 2 && result.stop == Stop::StackEnd && !result.NeedsFallback());
 
         Fake many;
         for (int i = 1; i < nu::kMaxFrames + 5; ++i)
