@@ -123,6 +123,9 @@ configure_file(bpcrash.cfg ${CMAKE_BINARY_DIR}/bpcrash.cfg COPYONLY)
 # Portable report-selection regression checks; no game required.
 add_executable(report_selection_test tests/report_selection.cpp)
 
+# Native unwind decision regressions plus a live x64 backend smoke test on Windows.
+add_executable(native_unwind_test tests/native_unwind.cpp src/dll/Platform_Win32.cpp)
+
 # Pure decoders only, no game required.
 add_executable(selftest tests/selftest.cpp src/dll/Symbols.cpp src/dll/Platform_Win32.cpp src/loader/Triage.cpp src/loader/Bitfix.cpp src/loader/AssetAnalysis.cpp src/loader/MintfixedContext.cpp src/loader/BlueprintRefs.cpp src/loader/PakContent.cpp)
 target_include_directories(selftest PRIVATE ${minhook_SOURCE_DIR}/include)

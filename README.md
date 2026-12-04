@@ -336,18 +336,45 @@ Symbolication covers **every loaded module**, not just the game:
 --- faulting instruction ---
 FSD-Win64-Shipping.exe!UPlayerCharacter::Tick+0x1A4
 
---- native call stack (probable return addresses, any module) ---
-   0  FSD-Win64-Shipping.exe!UObject::ProcessInternal+0x2C1
-   1  UE4SS.dll!LuaMod::on_update+0x88
-   2  bpcrash.dll!bpc::interceptor::HookProcessInternal+0x41
+--- native call stack (x64 metadata unwind) ---
+   0  FSD-Win64-Shipping.exe!UPlayerCharacter::Tick+0x1A4  [pc=0x...; rsp=0x...; symbol_pc=0x...; exception context]
+   1  FSD-Win64-Shipping.exe!UObject::ProcessInternal+0x2C1  [pc=0x...; rsp=0x...; symbol_pc=0x...; unwind metadata]
 ```
 
-No unwind data is involved or trusted, since RBP is often already garbage by the time you care.
-Instead the stack is scanned for values that sit in executable memory *and* have a call instruction
-decoded immediately before them, and the first 40 matches are printed. That filter is what makes the
-list readable; without it every vtable pointer, string literal and stale frame the thread ever had
-shows up too. The raw-RVA line in the native context above survives as a fallback, in case
-symbolication itself dies.
+The native walk starts with a copy of the exception context and uses x64 runtime function
+entries (`RtlLookupFunctionEntry`, `RtlVirtualUnwind`). On systems exporting
+`RtlVirtualUnwind2`, it uses that version for status reporting, stack limits and machine-frame
+identification, falling back to the original API if the newer export is absent or explicitly
+unsupported. Exports are resolved at startup, not during the crash. This works independently of
+RTTI and PDBs, and does not require an RBP frame-pointer chain. The original API cannot bound
+its internal reads; the SEH guard and validation of returned frames are best-effort, not a
+proof of stack integrity or protection against a blocked runtime function-table callback.
+The real PC is preserved; only known return addresses use PC-1 for symbol lookup (`symbol_pc`). Ambiguous function boundaries stop the walk rather than unwind the wrong entry.
+
+The raw PC/RSP walk is flushed before DbgHelp is called. A later symbol pass names those same
+frames where possible; it cannot erase the raw walk. A missing table entry may be an ABI leaf or
+an unregistered trampoline. For image-backed code with a plausible return address, a leaf pop
+is allowed, but that frame and every dependent frame are explicitly speculative. Any speculative
+walk, early zero PC, missing/invalid metadata, non-progress, invalid caller or unwind fault keeps
+the original scanner under its separate `probable return addresses, any module` heading. The
+scanner still starts at the original exception RSP. Its candidates are not confirmed callers.
+A zero PC exactly at the stack boundary or a non-speculative 40-frame limit skips the scanner;
+the latter is explicitly a truncated trace, not a complete stack. The metadata walk is skipped
+on stack overflow to avoid adding pressure to the faulting thread. The raw-RVA line and its
+format are unchanged, including for Bitfix attribution; Blueprint and pending-call tracing are
+independent and unchanged.
+
+The portable native-walk regression test can be built without a Windows SDK or game:
+
+```sh
+c++ -std=c++20 -O2 tests/native_unwind.cpp -o native_unwind_test
+./native_unwind_test
+```
+
+On Windows/Proton, build and run `native_unwind_test.exe` with CMake; it also exercises the
+real Win32 backend against a captured live context. Use the existing `hostload.exe <dll> --crash`
+(and `--overflow --vm`) harness for the exception-report path. Run under the target Proton
+version as well as native Windows; successful mock tests alone do not establish compatibility.
 
 When another injected DLL is on the stack, its frames get named out of its own PDB. The report also
 carries a full module table, and the endpoint self-test names what each resolution landed on, which
