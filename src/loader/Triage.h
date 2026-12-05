@@ -15,6 +15,7 @@ loader waits for the process to go, then reads the log, which is the same log an
 nothing here is per game.
 */
 
+#include <chrono>
 #include <filesystem>
 #include <string>
 #include <string_view>
@@ -54,8 +55,9 @@ namespace bpc::triage
     /* The crash report process `pid` left in `dir`, with Run()'s section appended. Returns that report, or an
        empty path when the process wrote no crash report (a clean exit). */
     fs::path AppendToReport(unsigned long pid, const fs::path& dir, const fs::path& gameExe,
-                            const std::vector<fs::path>& extraPaks);
+                            const std::vector<fs::path>& extraPaks, bool staticAnalysis = false);
 
     // Append Run()'s section to one given report. The `--triage` command line.
-    bool AppendTo(const fs::path& report, const fs::path& gameExe, const std::vector<fs::path>& extraPaks);
+    bool AppendTo(const fs::path& report, const fs::path& gameExe, const std::vector<fs::path>& extraPaks,
+                  bool staticAnalysis = false, std::chrono::milliseconds staticBudget = std::chrono::seconds(5));
 }

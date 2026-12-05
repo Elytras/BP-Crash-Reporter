@@ -12,35 +12,72 @@ namespace bpc::pak
         using shared::Lower;
         using shared::ReadAt;
         constexpr std::size_t kMaxFileBytes = 64u * 1024 * 1024;
+        constexpr std::int64_t kMaxIndexBytes = 128ll * 1024 * 1024;
+        constexpr std::int32_t kMaxIndexEntries = 1000000;
 
         template <class T> bool Get(const std::vector<char>& b, std::size_t& at, T& v)
         {
-            if (at + sizeof(T) > b.size()) return false;
-            std::memcpy(&v, &b[at], sizeof(T));
+            if (at > b.size() || sizeof(T) > b.size() - at) return false;
+            std::memcpy(&v, b.data() + at, sizeof(T));
             at += sizeof(T);
             return true;
         }
 
-        // A pak-index FString: int32 length, then that many bytes, or -length UTF-16 units (kept as ASCII).
+        // A pak-index FString is ANSI or UTF-16. Do not silently drop high
+        // bytes or embedded NULs: that can alias two different assets.
+        void AppendUtf8(std::string& out, std::uint32_t cp)
+        {
+            if (cp <= 0x7f) out.push_back(static_cast<char>(cp));
+            else if (cp <= 0x7ff) {
+                out.push_back(static_cast<char>(0xc0 | (cp >> 6)));
+                out.push_back(static_cast<char>(0x80 | (cp & 63)));
+            } else if (cp <= 0xffff) {
+                out.push_back(static_cast<char>(0xe0 | (cp >> 12)));
+                out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 63)));
+                out.push_back(static_cast<char>(0x80 | (cp & 63)));
+            } else {
+                out.push_back(static_cast<char>(0xf0 | (cp >> 18)));
+                out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 63)));
+                out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 63)));
+                out.push_back(static_cast<char>(0x80 | (cp & 63)));
+            }
+        }
+
         bool ReadFString(const std::vector<char>& b, std::size_t& at, std::string& out)
         {
-            std::int32_t n = 0;
-            if (!Get(b, at, n)) return false;
+            std::int32_t length = 0;
+            if (!Get(b, at, length)) return false;
             out.clear();
-            if (n < 0)
-            {
-                const std::size_t units = static_cast<std::size_t>(-static_cast<std::int64_t>(n));
-                if (at + units * 2 > b.size()) return false;
-                for (std::size_t i = 0; i < units; ++i)
-                    if (const char c = b[at + 2 * i]; c && !b[at + 2 * i + 1]) out += c;
-                at += units * 2;
+            if (!length) return true;
+            const auto units = static_cast<std::size_t>(length < 0 ?
+                -static_cast<std::int64_t>(length) : length);
+            if (units > 4096) return false;
+            if (length > 0) {
+                if (units > b.size() - at || b[at + units - 1] != '\0') return false;
+                for (std::size_t i = 0; i + 1 < units; ++i) {
+                    const auto ch = static_cast<unsigned char>(b[at + i]);
+                    if (!ch) return false;
+                    AppendUtf8(out, ch);
+                }
+                at += units;
                 return true;
             }
-            if (at + static_cast<std::size_t>(n) > b.size()) return false;
-            out.assign(&b[at], static_cast<std::size_t>(n));
-            while (!out.empty() && out.back() == 0) out.pop_back();
-            at += static_cast<std::size_t>(n);
-            return true;
+            if (units > (b.size() - at) / 2) return false;
+            for (std::size_t i = 0; i < units; ++i) {
+                std::uint16_t unit = 0;
+                if (!Get(b, at, unit)) return false;
+                if (i + 1 == units) return unit == 0;
+                if (!unit) return false;
+                std::uint32_t cp = unit;
+                if (unit >= 0xd800 && unit <= 0xdbff) {
+                    std::uint16_t low = 0;
+                    if (++i + 1 >= units || !Get(b, at, low) || low < 0xdc00 || low > 0xdfff)
+                        return false;
+                    cp = 0x10000 + ((unit - 0xd800u) << 10) + (low - 0xdc00u);
+                } else if (unit >= 0xdc00 && unit <= 0xdfff) return false;
+                AppendUtf8(out, cp);
+            }
+            return false;
         }
 
         // ---- inflate, after zlib's contrib/puff: small, one byte of input at a time, no tables beyond the code's own.
@@ -53,6 +90,7 @@ namespace bpc::pak
             std::uint32_t buf = 0;
             int cnt = 0;
             bool bad = false;
+            shared::Deadline deadline = shared::NoDeadline;
 
             int Bits(int need)
             {
@@ -123,8 +161,10 @@ namespace bpc::pak
                                                      8193, 12289, 16385, 24577 };
             static const std::uint8_t dext[30] = { 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6,
                                                    7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13 };
+            std::size_t work = 0;
             for (;;)
             {
+                if ((work++ & 1023) == 0 && shared::Expired(s.deadline)) return false;
                 int sym = Decode(s, lit);
                 if (sym < 0) return false;
                 if (sym < 256)
@@ -190,13 +230,25 @@ namespace bpc::pak
         }
     }
 
-    bool Inflate(const char* in, std::size_t size, std::vector<char>& out, std::size_t limit)
+    bool Inflate(const char* in, std::size_t size, std::vector<char>& out, std::size_t limit,
+                 shared::Deadline deadline)
     {
+        if (shared::Expired(deadline)) return false;
         // CM must be deflate, and a preset dictionary is not something a pak block has.
-        if (size < 2 || (static_cast<std::uint8_t>(in[0]) & 0x0f) != 8 || (static_cast<std::uint8_t>(in[1]) & 0x20)) return false;
-        BitReader s{ reinterpret_cast<const std::uint8_t*>(in) + 2, size - 2 };
+        if (!in || size < 6 || out.size() > limit) return false;
+        const auto cmf = static_cast<std::uint8_t>(in[0]), flg = static_cast<std::uint8_t>(in[1]);
+        if ((cmf & 0x0f) != 8 || (cmf >> 4) > 7 || (flg & 0x20) ||
+            (static_cast<unsigned>(cmf) * 256 + flg) % 31 != 0) return false;
+        // A zlib stream has its own LZ history. Decoding directly into the
+        // caller's accumulated blocks would accept invalid cross-stream
+        // backreferences and leave partial output on error.
+        std::vector<char> decoded;
+        const auto remaining = limit - out.size();
+        BitReader s{ reinterpret_cast<const std::uint8_t*>(in) + 2, size - 6 };
+        s.deadline = deadline;
         for (;;)
         {
+            if (shared::Expired(deadline)) return false;
             const int last = s.Bits(1), type = s.Bits(2);
             if (s.bad) return false;
             if (type == 0)
@@ -207,16 +259,30 @@ namespace bpc::pak
                 if (s.at + 4 > s.n) return false;
                 const unsigned len = s.p[s.at] | (s.p[s.at + 1] << 8), inverse = s.p[s.at + 2] | (s.p[s.at + 3] << 8);
                 s.at += 4;
-                if ((len ^ 0xffffu) != inverse || s.at + len > s.n || out.size() + len > limit) return false;
+                if ((len ^ 0xffffu) != inverse || s.at + len > s.n || len > remaining - decoded.size()) return false;
                 const char* from = reinterpret_cast<const char*>(s.p + s.at);
-                out.insert(out.end(), from, from + len);
+                decoded.insert(decoded.end(), from, from + len);
                 s.at += len;
             }
-            else if (type == 1) { if (!Fixed(s, out, limit)) return false; }
-            else if (type == 2) { if (!Dynamic(s, out, limit)) return false; }
+            else if (type == 1) { if (!Fixed(s, decoded, remaining)) return false; }
+            else if (type == 2) { if (!Dynamic(s, decoded, remaining)) return false; }
             else return false;
-            if (last) return true;
+            if (last) break;
         }
+        if (s.at != s.n) return false;
+        std::uint32_t a = 1, b = 0;
+        std::size_t work = 0;
+        for (unsigned char ch : decoded) {
+            if ((work++ & 4095) == 0 && shared::Expired(deadline)) return false;
+            a = (a + ch) % 65521u;
+            b = (b + a) % 65521u;
+        }
+        std::uint32_t expected = 0;
+        for (std::size_t i = size - 4; i < size; ++i)
+            expected = (expected << 8) | static_cast<std::uint8_t>(in[i]);
+        if ((b << 16 | a) != expected) return false;
+        out.insert(out.end(), decoded.begin(), decoded.end());
+        return true;
     }
 
     bool HasName(const std::vector<char>& uasset, std::string_view name)
@@ -238,9 +304,10 @@ namespace bpc::pak
         return false;
     }
 
-    Reader::Reader(const fs::path& pak) : in_(pak, std::ios::binary)
+    Reader::Reader(const fs::path& pak, shared::Deadline deadline)
+        : in_(pak, std::ios::binary), deadline_(deadline)
     {
-        if (!in_) return;
+        if (!in_ || shared::Expired(deadline_)) return;
         in_.seekg(0, std::ios::end);
         const std::int64_t size = in_.tellg();
         const std::int64_t tailAt = size > 300 ? size - 300 : 0;
@@ -256,7 +323,15 @@ namespace bpc::pak
         std::size_t p = at + 4;
         std::int32_t version = 0;
         std::int64_t indexOffset = 0, indexSize = 0;
-        if (!Get(tail, p, version) || !Get(tail, p, indexOffset) || !Get(tail, p, indexSize) || version < 10) return;
+        if (!Get(tail, p, version) || !Get(tail, p, indexOffset) || !Get(tail, p, indexSize) ||
+            (version != 10 && version != 11)) return;
+        const auto footerStart = tailAt + static_cast<std::int64_t>(at) - 1;
+        const auto validIndex = [&](std::int64_t offset, std::int64_t length) {
+            return offset >= 0 && length > 0 && length <= kMaxIndexBytes &&
+                   offset <= footerStart && length <= footerStart - offset;
+        };
+        if (!validIndex(indexOffset, indexSize)) return;
+        dataEnd_ = static_cast<std::uint64_t>(indexOffset);
         // The index hash (20 bytes), then five 32-byte compression method names.
         for (std::size_t i = 0; i < 5; ++i)
         {
@@ -275,37 +350,66 @@ namespace bpc::pak
         std::int32_t entries = 0, has = 0, encodedSize = 0;
         std::uint64_t seed = 0;
         std::int64_t fdiOffset = 0, fdiSize = 0;
-        if (!Get(index, q, entries) || !Get(index, q, seed) || !Get(index, q, has)) return;
-        if (has) q += 8 + 8 + 20;                               // path hash index: offset, size, hash
-        if (!Get(index, q, has) || !has || !Get(index, q, fdiOffset) || !Get(index, q, fdiSize)) return;
-        q += 20;                                                // the directory index's hash
+        if (!Get(index, q, entries) || entries < 0 || entries > kMaxIndexEntries ||
+            !Get(index, q, seed) || !Get(index, q, has) || (has != 0 && has != 1)) return;
+        if (has) {
+            std::int64_t hashOffset = 0, hashSize = 0;
+            if (!Get(index, q, hashOffset) || !Get(index, q, hashSize) ||
+                !validIndex(hashOffset, hashSize) || q > index.size() || index.size() - q < 20) return;
+            dataEnd_ = (std::min)(dataEnd_, static_cast<std::uint64_t>(hashOffset));
+            q += 20;
+        }
+        if (!Get(index, q, has) || has != 1 || !Get(index, q, fdiOffset) ||
+            !Get(index, q, fdiSize) || !validIndex(fdiOffset, fdiSize) ||
+            q > index.size() || index.size() - q < 20) return;
+        dataEnd_ = (std::min)(dataEnd_, static_cast<std::uint64_t>(fdiOffset));
+        q += 20;
         if (!Get(index, q, encodedSize) || encodedSize < 0 || q + static_cast<std::size_t>(encodedSize) > index.size()) return;
         encoded_.assign(index.begin() + static_cast<std::ptrdiff_t>(q), index.begin() + static_cast<std::ptrdiff_t>(q + encodedSize));
 
         const std::vector<char> fdi = ReadAt(in_, fdiOffset, fdiSize);
         std::size_t r = 0;
         std::int32_t folders = 0;
-        if (!Get(fdi, r, folders)) return;
+        if (!Get(fdi, r, folders) || folders < 0 || folders > kMaxIndexEntries) return;
+        constexpr std::size_t kMaxKeyLength = 1024, kMaxKeyBytes = 128u * 1024 * 1024;
+        std::size_t keyBytes = 0;
+        if (mount.size() > kMaxKeyLength) return;
+        std::int32_t totalFiles = 0;
         std::string folder, name;
         for (std::int32_t d = 0; d < folders; ++d)
         {
+            if ((d & 255) == 0 && shared::Expired(deadline_)) return;
             std::int32_t files = 0;
-            if (!ReadFString(fdi, r, folder) || !Get(fdi, r, files)) return;
+            if (!ReadFString(fdi, r, folder) || !Get(fdi, r, files) ||
+                files < 0 || files > kMaxIndexEntries - totalFiles) return;
+            totalFiles += files;
             while (!folder.empty() && folder[0] == '/') folder.erase(0, 1);
+            if (folder.size() > kMaxKeyLength - mount.size()) return;
             for (std::int32_t i = 0; i < files; ++i)
             {
+                if ((i & 255) == 0 && shared::Expired(deadline_)) return;
                 std::int32_t entry = 0;
-                if (!ReadFString(fdi, r, name) || !Get(fdi, r, entry)) return;
-                files_.emplace(Lower(mount + folder + name), entry);
+                if (!ReadFString(fdi, r, name) || name.empty() || !Get(fdi, r, entry)) return;
+                if (name.size() > kMaxKeyLength - mount.size() - folder.size()) return;
+                const auto length = mount.size() + folder.size() + name.size();
+                // Charge every attempted key, even collisions, to bound work.
+                if (length > kMaxKeyBytes - keyBytes) return;
+                keyBytes += length;
+                auto key = Lower(mount + folder + name);
+                std::replace(key.begin(), key.end(), '\\', '/');
+                auto [it, inserted] = files_.emplace(std::move(key), entry);
+                // Case-normalized collisions are not reliable physical file
+                // identities. Keep the entry visible but unreadable.
+                if (!inserted) it->second = -1;
             }
         }
-        ok_ = true;
+        ok_ = !shared::Expired(deadline_);
     }
 
     std::vector<char> Reader::Read(const std::string& file)
     {
         const auto it = files_.find(file);
-        if (!ok_ || it == files_.end() || it->second < 0) return {};
+        if (shared::Expired(deadline_) || !ok_ || it == files_.end() || it->second < 0) return {};
 
         // FPakFile::DecodePakEntry: a flags word, then only the fields that do not fit the flags.
         std::size_t p = static_cast<std::size_t>(it->second);
@@ -331,6 +435,8 @@ namespace bpc::pak
         // The data follows the FPakEntry record the file starts with: three int64, the method, a SHA-1,
         // the block table of a compressed entry, a flags byte and the block size.
         const std::uint64_t header = 8 + 8 + 8 + 4 + 20 + (method ? 4 + 16ull * blocks : 0) + 1 + 4;
+        if (offset > dataEnd_ || header > dataEnd_ - offset ||
+            stored > dataEnd_ - offset - header) return {};
         if (!method) return ReadAt(in_, static_cast<std::int64_t>(offset + header), static_cast<std::int64_t>(size));
         if (method > 5 || methods_[method - 1] != "zlib" || !blocks) return {};
 
@@ -339,13 +445,20 @@ namespace bpc::pak
         if (blocks > 1)
             for (auto& s : sizes)
                 if (!Get(encoded_, p, s)) return {};
+        std::uint64_t sum = 0;
+        for (const auto blockBytes : sizes) {
+            if (!blockBytes || blockBytes > stored - sum) return {};
+            sum += blockBytes;
+        }
+        if (sum != stored) return {};
         std::vector<char> out;
         out.reserve(static_cast<std::size_t>(size));
         std::uint64_t from = offset + header;
         for (const auto blockBytes : sizes)
         {
+            if (shared::Expired(deadline_)) return {};
             const std::vector<char> block = ReadAt(in_, static_cast<std::int64_t>(from), blockBytes);
-            if (block.empty() || !Inflate(block.data(), block.size(), out, static_cast<std::size_t>(size))) return {};
+            if (block.empty() || !Inflate(block.data(), block.size(), out, static_cast<std::size_t>(size), deadline_)) return {};
             from += blockBytes;
         }
         return out.size() == size ? out : std::vector<char>{};
