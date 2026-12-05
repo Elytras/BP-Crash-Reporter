@@ -134,6 +134,34 @@ std::string SafeText(std::string value, std::size_t limit = 256) {
     return value;
 }
 
+// Report retained per-file provenance, without pretending generated inputs
+// or ambiguous candidates are the effective source of an entire package.
+void FileProviderLines(std::ostringstream& out, const std::string& prefix,
+                       const mintfixed::PackageOwner& owner,
+                       const mintfixed::LoadedOwnership& ownership) {
+    constexpr std::size_t kMaxCandidates = 15;
+    for (const auto& [path, file] : owner.files) {
+        const auto suffix = path.substr(path.find_last_of('.') + 1);
+        const auto label = prefix + "file[" + SafeText(suffix, 16) + "].";
+        out << label << "provider : " << (file.providerKind.empty() ? "none" : file.providerKind);
+        if (file.effectiveModOrder)
+            out << " " << SafeText(ownership.sourceMods.at(*file.effectiveModOrder).name)
+                << " (integration_order=" << *file.effectiveModOrder << ")";
+        out << "\n";
+        std::size_t total = 0;
+        for (const auto& [order, state] : file.candidates) {
+            if (state == "overwritten" || state == "rejected" || state == "won") continue;
+            if (++total <= kMaxCandidates)
+                out << label << "possible_source : " << SafeText(ownership.sourceMods.at(order).name)
+                    << " (integration_order=" << order << "; " << state << ")\n";
+        }
+        if (total) {
+            out << label << "possible_source.total : " << total << "\n";
+            out << label << "possible_source.omitted : " << (total > kMaxCandidates ? total - kMaxCandidates : 0) << "\n";
+        }
+    }
+}
+
 struct ModHit {
     const mintfixed::Mod* mod = nullptr;
     std::string member;
@@ -160,7 +188,7 @@ std::string AnalyzeMintfixed(const mintfixed::LoadedContext& loaded,
     }
     const auto eligible = [&](const std::string& package, std::uint64_t order) {
         const auto* owner = ownership.Find(package);
-        return !owner || (owner->effectiveModOrder && *owner->effectiveModOrder == order);
+        return !owner || owner->PossibleSource(order);
     };
     const auto project = ProjectName(gameExe);
     if (project.empty()) {
@@ -284,8 +312,10 @@ std::string AnalyzeMintfixed(const mintfixed::LoadedContext& loaded,
         const auto prefix = "asset[" + std::to_string(++assetIndex) + "].";
         out << prefix << "object           : " << SafeText(candidate.display, 512) << "\n";
         out << prefix << "package          : " << SafeText(key, 512) << "\n";
-        if (const auto* owner = ownership.Find(key))
+        if (const auto* owner = ownership.Find(key)) {
             out << prefix << "ownership        : " << owner->status << "\n";
+            if (!owner->effectiveModOrder) FileProviderLines(out, prefix, *owner, ownership);
+        }
         const auto it = found.find(key);
         const std::size_t count = it == found.end() ? 0 : it->second.size();
         out << prefix << "source_pak_hits  : " << count << "\n";
@@ -834,7 +864,7 @@ std::string AnalyzeStaticSymbols(const std::string& report, const fs::path& game
                 const auto& mod = ownership.sourceMods.at(*owner->effectiveModOrder);
                 out << prefix << "mod       : " << SafeText(mod.name) << "\n";
                 out << prefix << "integration_order : " << *owner->effectiveModOrder << "\n";
-            }
+            } else FileProviderLines(out, prefix, *owner, ownership);
         } else {
             out << prefix << "ownership : " << (isMerged ? "unresolved" : "physical_pak_only") << "\n";
         }
@@ -847,7 +877,7 @@ std::string AnalyzeStaticSymbols(const std::string& report, const fs::path& game
     std::map<std::string, std::vector<std::string>> possibleSources;
     if (context) {
         for (const auto& hit : hits)
-            if (hit.merged && !packageOwner(hit.package, true))
+            if (hit.merged)
                 possibleSources.try_emplace(hit.package);
         if (!possibleSources.empty()) {
             for (const auto& mod : context->installedMods) {
@@ -856,7 +886,9 @@ std::string AnalyzeStaticSymbols(const std::string& report, const fs::path& game
                     for (const auto& file : indexed.packages) {
                         auto key = shared::PackageKey(file, project);
                         const auto it = possibleSources.find(key);
-                        if (it != possibleSources.end() && seen.insert(std::move(key)).second)
+                        const auto* owner = packageOwner(key, true);
+                        if (it != possibleSources.end() && (!owner || owner->PossibleSource(mod.integrationOrder)) &&
+                            seen.insert(std::move(key)).second)
                             it->second.push_back(SafeText(mod.name) + " (integration_order " +
                                 std::to_string(mod.integrationOrder) + ")");
                     }
@@ -873,11 +905,11 @@ std::string AnalyzeStaticSymbols(const std::string& report, const fs::path& game
         out << prefix << "pak     : " << SafeText(PathUtf8(hit.pak), 1024) << "\n";
         out << prefix << "score   : " << hit.score << "\n";
         ownershipLines(prefix, hit.package, hit.merged);
-        if (hit.merged && !packageOwner(hit.package, true)) {
+        if (hit.merged) {
             const auto possible = possibleSources.find(hit.package);
             if (possible != possibleSources.end())
-                for (const auto& mod : possible->second)
-                    out << prefix << "possible_source : " << mod << "\n";
+                for (std::size_t i = 0; i < possible->second.size() && i < 15; ++i)
+                    out << prefix << "possible_source : " << possible->second[i] << "\n";
         }
         auto matches = hit.matches;
         const auto weight = [&](const auto& match) {
@@ -1015,6 +1047,7 @@ std::string AnalyzePaks(const std::string& report, const fs::path& gameExe, cons
             out << prefix << "ownership   : " << owner->status << "\n";
             if (owner->effectiveModOrder)
                 out << prefix << "mod[1]       : " << SafeText(ownership.sourceMods.at(*owner->effectiveModOrder).name) << "\n";
+            else FileProviderLines(out, prefix, *owner, ownership);
             return;
         }
         std::size_t index = 0;

@@ -69,9 +69,29 @@ struct SourceMod {
     std::string name, provider, modioModId, modioFileId;
 };
 
+struct FileOwner {
+    std::string providerKind;
+    std::optional<std::uint64_t> effectiveModOrder;
+    std::map<std::uint64_t, std::string> candidates;
+};
+
 struct PackageOwner {
     std::string status;
     std::optional<std::uint64_t> effectiveModOrder;
+    std::map<std::string, FileOwner> files;
+
+    // Suppress a source only when every recorded contribution from it
+    // was explicitly discarded. Absence of a record is not negative evidence.
+    bool PossibleSource(std::uint64_t order) const {
+        bool recorded = false;
+        for (const auto& [path, file] : files) {
+            const auto candidate = file.candidates.find(order);
+            if (candidate == file.candidates.end()) continue;
+            recorded = true;
+            if (candidate->second != "overwritten" && candidate->second != "rejected") return true;
+        }
+        return !recorded;
+    }
 };
 
 struct LoadedOwnership {

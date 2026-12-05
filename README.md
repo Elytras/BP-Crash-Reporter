@@ -539,8 +539,10 @@ the fingerprint and source table validate. Generated, mixed and ambiguous
 packages do not get a single owner. The static mod ranking aggregates only
 verified effective owners, using the strongest match per crash symbol across
 all of a mod's matching packages rather than rewarding repeated imports.
-Generated package evidence is listed separately; mixed or unresolved copies
-remain package-level evidence. The reporter still analyzes physical PAKs
+Generated package evidence is listed separately. Mixed, generated and unknown
+packages retain per-file providers and non-discarded candidates. Source-index
+matches are suppressed only when the ledger explicitly records all known
+contributions from that mod as overwritten or rejected. The reporter still analyzes physical PAKs
 without Mintfixed or either manifest. Neither runtime hooks nor dependencies
 are changed.
 

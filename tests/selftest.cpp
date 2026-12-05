@@ -372,6 +372,8 @@ void TestMintfixedContext()
             const auto valid = mintfixed::LoadOwnership(exe, &loaded.context);
             CHECK(valid.valid);
             CHECK(valid.Find(key) && valid.Find(key)->effectiveModOrder == 0);
+            CHECK(valid.Find(key) && valid.Find(key)->PossibleSource(0));
+            CHECK(valid.Find(key) && !valid.Find(key)->PossibleSource(1));
             CHECK(mintfixed::LoadOwnership(exe).valid); // independently usable
             ownership["packages"][0]["effective_mod_order"] = 1;
             save();
@@ -392,6 +394,8 @@ void TestMintfixedContext()
             save();
             const auto generated = mintfixed::LoadOwnership(exe, &loaded.context);
             CHECK(generated.valid && generated.Find(key) && !generated.Find(key)->effectiveModOrder);
+            CHECK(generated.Find(key) && generated.Find(key)->PossibleSource(0));
+            CHECK(generated.Find(key) && !generated.Find(key)->PossibleSource(1));
             fs::remove(ownerPath);
         }
         const fs::path report = temp / "crash.txt";
@@ -1167,7 +1171,11 @@ void TestPakCompatibility()
         CHECK(has(owned, "analysis.ownership        : verified_current_installation"));
         CHECK(has(owned, "static_mod_rank.total      : 1"));
         CHECK(has(owned, "static_mod_rank[1].mod : Winning mod (integration_order=0)"));
-        CHECK(!has(owned, "Overwritten mod"));
+        // The second mod is overwritten for ordinary packages, but wins
+        // the mixed sidecar and is a generated input elsewhere.
+        CHECK(has(owned, "file[uexp].provider : mod Overwritten mod (integration_order=1)"));
+        CHECK(has(owned, "possible_source : Overwritten mod (integration_order=1; generated_input)"));
+        CHECK(!has(owned, ".mod       : Overwritten mod"));
         CHECK(has(owned, "; packages=2; distinct_symbols="));
         CHECK(has(owned, "generated_packages.total  : 1"));
         CHECK(has(owned, "generated_match[1].package : fsd/content/mod/bp_writes"));
