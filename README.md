@@ -518,14 +518,18 @@ MIT, see [LICENSE](LICENSE).
 
 ### Experimental static Blueprint symbol evidence
 
-After exit, the loader can match the active Blueprint stack, typed local object
-references and clearly labelled invalid return-value locals against serialized
-ASCII names in discovered mod PAK headers. It ranks package copies using
-symbol rarity in the inspected corpus. This initial pass is a bounded name
-heuristic, **not** an import-table or bytecode parser; it does not establish
-property writes or causation. Unsupported entries and scan limits are reported.
+After exit, the loader matches active Blueprint frames, typed local object
+references and clearly labelled invalid return-value locals against decoded
+UE4.27 package name maps, imports and exports. It follows bounded resource
+outer chains to report resolved imported identities, distinguishes definitions
+from imports, and gives generic name-map matches lower weight. Symbol rarity
+is measured across successfully inspected package copies. Unknown package
+layouts, malformed tables, unsupported entries and scan limits are reported.
 
-An optional Mintfixed `package_ownership.json` (see
+This is static resource-table evidence, not a bytecode parser; imports and
+name matches do not establish calls, property writes, execution or causation.
+
+An optional `package_ownership.json` (see
 [the proposed contract](https://github.com/Wasserkleber/mintfixed/pull/19))
 maps packages in the current merged PAK to their original effective mod when
 the fingerprint and source table validate. Generated, mixed and ambiguous

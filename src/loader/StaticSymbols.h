@@ -1,10 +1,8 @@
 #pragma once
-// First-stage static evidence only: exact serialized ASCII FString matches
-// inside cooked package headers. This deliberately does not claim that a
-// matching name is an import, a call site, a write or an executed instruction.
-// Replace this matcher with the structured package/bytecode reader when ready.
+// Static evidence from decoded UE4.27 name and resource maps. Imports
+// establish a serialized relationship, not an executed call or property write.
+#include "PackageReader.h"
 #include <algorithm>
-#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cmath>
@@ -82,46 +80,72 @@ inline std::vector<Symbol> FromReport(const std::string& report) {
     return result;
 }
 
-// Index the sought names by their serialized length, then scan each header
-// once. A mere substring (including in a longer FString) does not match.
+enum class Kind { NameMap, Export, Import };
+struct Match {
+    std::size_t symbol = 0;
+    Kind kind = Kind::NameMap;
+    std::string identity;
+    std::string type;
+};
+inline const char* Label(Kind kind) {
+    switch (kind) {
+    case Kind::Import: return "resolved_import";
+    case Kind::Export: return "export_definition";
+    default: return "name_map";
+    }
+}
+inline double Strength(Kind kind) {
+    return kind == Kind::Import ? 3.0 : kind == Kind::Export ? 2.0 : 1.0;
+}
+
 class Matcher {
-    std::array<std::vector<std::size_t>, 130> lengths_;
-    std::vector<std::string> names_;
+    std::map<std::string, std::size_t> names_;
 public:
     explicit Matcher(const std::vector<Symbol>& symbols) {
-        for (const auto& symbol : symbols) {
-            auto name = Folded(symbol.name);
-            if (!name.empty() && name.size() + 1 < lengths_.size())
-                lengths_[name.size() + 1].push_back(names_.size());
-            names_.push_back(std::move(name));
-        }
+        for (std::size_t i = 0; i < symbols.size(); ++i)
+            names_.emplace(Folded(symbols[i].name), i);
     }
 
-    std::vector<std::size_t> Match(const std::vector<char>& bytes) const {
-        std::vector<std::size_t> matches;
-        // Only ordinary little-endian UE cooked packages, not arbitrary files.
-        if (bytes.size() < 4 || static_cast<unsigned char>(bytes[0]) != 0xc1 ||
-            static_cast<unsigned char>(bytes[1]) != 0x83 ||
-            static_cast<unsigned char>(bytes[2]) != 0x2a ||
-            static_cast<unsigned char>(bytes[3]) != 0x9e) return matches;
-        std::vector<bool> matched(names_.size());
-        for (std::size_t at = 4; at + 4 < bytes.size(); ++at) {
-            const auto length = static_cast<unsigned char>(bytes[at]);
-            if (length < 2 || length >= lengths_.size() || lengths_[length].empty() ||
-                bytes[at + 1] || bytes[at + 2] || bytes[at + 3] ||
-                length > bytes.size() - at - 4 || bytes[at + 4 + length - 1]) continue;
-            for (const auto i : lengths_[length]) {
-                if (matched[i]) continue;
-                const auto& name = names_[i];
-                if (std::equal(name.begin(), name.end(), bytes.begin() + static_cast<std::ptrdiff_t>(at + 4),
-                               [](char a, char b) { return a == Fold(b); })) {
-                    matched[i] = true;
-                    matches.push_back(i);
-                }
+    std::vector<Match> MatchTables(const package::Tables& tables,
+                                   const std::string& ownPackage) const {
+        std::map<std::size_t, Match> best;
+        const auto add = [&](const std::string& name, Kind kind, std::string identity, std::string type) {
+            const auto wanted = names_.find(Folded(name));
+            if (wanted == names_.end()) return;
+            auto [it, inserted] = best.try_emplace(wanted->second,
+                Match{wanted->second, kind, identity, type});
+            if (inserted) return;
+            if (Strength(kind) > Strength(it->second.kind))
+                it->second = {wanted->second, kind, std::move(identity), std::move(type)};
+            else if (kind == it->second.kind && kind != Kind::NameMap &&
+                     it->second.identity != identity) {
+                // Multiple distinct object identities share the crash's short
+                // symbol. Do not select one arbitrarily or score it twice.
+                it->second.identity = "multiple_matching_identities";
+                it->second.type = "ambiguous";
             }
+        };
+        for (const auto& name : tables.names)
+            add(name, Kind::NameMap, {}, {});
+        for (std::size_t i = 0; i < tables.imports.size(); ++i) {
+            const auto& item = tables.imports[i];
+            const auto name = tables.Text(item.objectName);
+            if (!names_.contains(Folded(name))) continue;
+            const auto identity = tables.Identity(-static_cast<std::int32_t>(i + 1), ownPackage);
+            if (!identity.empty())
+                add(name, Kind::Import, identity, tables.Text(item.className));
         }
-        std::sort(matches.begin(), matches.end());
-        return matches;
+        for (std::size_t i = 0; i < tables.exports.size(); ++i) {
+            const auto& item = tables.exports[i];
+            const auto name = tables.Text(item.objectName);
+            if (!names_.contains(Folded(name))) continue;
+            const auto identity = tables.Identity(static_cast<std::int32_t>(i + 1), ownPackage);
+            if (!identity.empty())
+                add(name, Kind::Export, identity, tables.Identity(item.classIndex, ownPackage));
+        }
+        std::vector<Match> result;
+        for (auto& [index, match] : best) result.push_back(std::move(match));
+        return result;
     }
 };
 

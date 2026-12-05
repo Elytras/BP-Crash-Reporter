@@ -775,11 +775,71 @@ void TestPakCompatibility()
     CHECK(has(orphan, "parent.packages           : 0"));
     CHECK(has(orphan, "verdict                   : parent_package_not_installed"));
 
-    // Static name evidence can implicate a separate package absent from the stack.
+    // Real-shaped UE4.27 resource maps; the old name-only compatibility
+    // fixtures above intentionally do not constitute valid package summaries.
+    const auto cooked = [](bool importFunction, const std::string& symbol, bool badOuter = false) {
+        std::vector<std::string> map{
+            "None", "/Script/CoreUObject", "Package", "/Game/Data/BP_GameData",
+            "BlueprintGeneratedClass", "BP_GameData_C", "Function", symbol, "BP_CustomCosmetics_C"
+        };
+        std::string body;
+        const auto i32 = [&](std::int32_t v) { Put<std::int32_t>(body, v); };
+        const auto fn = [&](std::int32_t v) { i32(v); i32(0); };
+        const auto fix = [&](std::size_t at, std::int32_t v) {
+            std::memcpy(body.data() + at, &v, sizeof(v));
+        };
+        Put<std::uint32_t>(body, 0x9e2a83c1u);
+        i32(-7); i32(0); i32(0); i32(0); i32(0);
+        const auto headerAt = body.size(); i32(0);
+        i32(0); // empty folder
+        Put<std::uint32_t>(body, 0x80000000u);
+        i32(static_cast<std::int32_t>(map.size()));
+        const auto namesAt = body.size(); i32(0);
+        i32(0); i32(0); // gatherable text
+        i32(1); const auto exportsAt = body.size(); i32(0);
+        i32(importFunction ? 3 : 2);
+        const auto importsAt = body.size(); i32(0);
+        i32(0); i32(0); i32(0); i32(0); i32(0); // depends, soft refs, searchable, thumbnail
+        body.append(64, '\0'); // remaining summary fields not used by this reader
+        fix(namesAt, static_cast<std::int32_t>(body.size()));
+        for (const auto& name : map) {
+            PutFString(body, name);
+            i32(0); // name hashes
+        }
+        fix(importsAt, static_cast<std::int32_t>(body.size()));
+        fn(1); fn(2); i32(0); fn(3); // package
+        fn(1); fn(4); i32(-1); fn(5); // class
+        if (importFunction) { fn(1); fn(6); i32(badOuter ? -99 : -2); fn(7); }
+        fix(exportsAt, static_cast<std::int32_t>(body.size()));
+        i32(-2); i32(0); i32(0); i32(0); fn(8); i32(0);
+        Put<std::int64_t>(body, 0); Put<std::int64_t>(body, 0);
+        body.append(60, '\0');
+        fix(headerAt, static_cast<std::int32_t>(body.size()));
+        return body;
+    };
+    const auto validPackage = cooked(true, "GetVanityCategoryIcon");
+    const auto bytesOf = [](const std::string& data) { return std::vector<char>(data.begin(), data.end()); };
+    const auto tables = package::Parse(bytesOf(validPackage));
+    CHECK(tables && tables->imports.size() == 3 && tables->exports.size() == 1);
+    if (tables) {
+        CHECK(tables->Identity(-3) == "/Game/Data/BP_GameData.BP_GameData_C.GetVanityCategoryIcon");
+        CHECK(tables->Identity(1, "/Game/Mod/BP_CustomCosmetics") ==
+              "/Game/Mod/BP_CustomCosmetics.BP_CustomCosmetics_C");
+        auto cyclic = *tables;
+        cyclic.imports[1].outer = -2;
+        CHECK(cyclic.Identity(-3).empty());
+    }
+    CHECK(!package::Parse(bytesOf(cooked(true, "GetVanityCategoryIcon", true))));
+    CHECK(!package::Parse(bytesOf(validPackage.substr(0, validPackage.size() - 1))));
+    auto unsupported = validPackage;
+    unsupported[4] = static_cast<char>(-8); // UE5 summary
+    CHECK(!package::Parse(bytesOf(unsupported)));
+    CHECK(!package::Parse(bytesOf(names({"GetVanityCategoryIcon"}))));
     WritePak(paks / "Cosmetics_P.pak", "FSD/Content/Mod/", {
-        { "BP_CustomCosmetics.uasset", names({"BP_GameData_C", "GetVanityCategoryIcon"}), true },
-        { "BP_Common.uasset", names({"BP_GameData_C"}) },
-        { "BP_Substring.uasset", names({"GetVanityCategoryIconExtra"}) } });
+        { "BP_CustomCosmetics.uasset", validPackage, true },
+        { "BP_Common.uasset", cooked(false, "UnrelatedName") },
+        { "BP_Substring.uasset", cooked(false, "GetVanityCategoryIconExtra") },
+        { "BP_OnlyName.uasset", cooked(false, "GetVanityCategoryIcon") } });
     const std::string reportText =
         "--- blueprint call stack (2 frames, innermost first) ---\n"
         "#0  /Game/UI/Slot.Slot_C:SetTypeIcon\n"
@@ -793,10 +853,13 @@ void TestPakCompatibility()
     CHECK(symbols::Weight(1, 100, 1) > symbols::Weight(1, 100, 90));
     const auto staticReport = analyse("static.txt", reportText.c_str());
     CHECK(has(staticReport, "--- static Blueprint symbol evidence"));
-    CHECK(has(staticReport, "analysis.mode             : serialized_name_heuristic"));
+    CHECK(has(staticReport, "analysis.mode             : ue4_27_resource_maps"));
     CHECK(has(staticReport, "symbol_match[1].package : fsd/content/mod/bp_customcosmetics"));
     CHECK(has(staticReport, "symbol_match[1].name    : GetVanityCategoryIcon"));
-    CHECK(!has(staticReport, "bp_substring"));
+    CHECK(has(staticReport, "symbol_match[1].evidence: resolved_import"));
+    CHECK(has(staticReport, "symbol_match[1].identity: /Game/Data/BP_GameData.BP_GameData_C.GetVanityCategoryIcon"));
+    CHECK(has(staticReport, "evidence: name_map"));
+    CHECK(!has(staticReport, "name    : GetVanityCategoryIconExtra"));
     CHECK(has(staticReport, "verification.causation    : not_established"));
     CHECK(staticReport.find("--- static Blueprint symbol evidence") ==
           staticReport.rfind("--- static Blueprint symbol evidence"));
