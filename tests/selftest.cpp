@@ -1002,6 +1002,37 @@ void TestPakCompatibility()
     CHECK(has(staticReport, "static_write[1].memory_offset : 0"));
     CHECK(staticReport.find("--- static Blueprint symbol evidence") ==
           staticReport.rfind("--- static Blueprint symbol evidence"));
+    // A different report must reuse parsed PAK data, but recompute its own
+    // ranking, class correlation and ownership. Do not compare timestamps
+    // or cache diagnostics, which legitimately differ between runs.
+    CHECK(has(staticReport, "cache.table_hits          : 0\n"));
+    CHECK(has(staticReport, "cache.write_scan_hits     : 0\n"));
+    const auto warm = analyse("static-warm.txt", reportText.c_str());
+    CHECK(!has(warm, "cache.table_hits          : 0\n"));
+    CHECK(has(warm, "cache.write_scan_hits     : 1\n"));
+    const auto evidenceOnly = [](const std::string& report) {
+        const auto start = report.find("--- static Blueprint symbol evidence");
+        if (start == std::string::npos) return std::string{};
+        std::istringstream input(report.substr(start));
+        std::string result, line;
+        while (std::getline(input, line)) {
+            if (line.starts_with("cache.")) continue;
+            // Another analysis section may follow; it is not part of this test.
+            if (line.starts_with("--- ") && !line.starts_with("--- static Blueprint")) break;
+            result += line + "\n";
+        }
+        return result;
+    };
+    CHECK(!evidenceOnly(staticReport).empty());
+    CHECK(evidenceOnly(warm) == evidenceOnly(staticReport));
+    // The persistent assignment index contains all supported destinations,
+    // not the previous crash's class filter.
+    const std::string differentReport =
+        "--- blueprint call stack (1 frame) ---\n"
+        "#0  /Game/Other/Unrelated.Unrelated_C:ConfigureCosmetics\n";
+    const auto different = analyse("static-different.txt", differentReport.c_str());
+    CHECK(has(different, "write_scan.related_writes     : 0"));
+    CHECK(!has(different, "static_write[1].property      : VanityIcon"));
     // Neither fatal nor Blueprint evidence: no compatibility/static section.
     const std::string plainCrash = analyse("plain.txt", "assert  : Assertion failed: x\n");
     CHECK(!has(plainCrash, "--- blueprint compatibility"));
