@@ -973,10 +973,22 @@ void TestPakCompatibility()
         script.push_back(0x2a);
         const auto repeated = script;
         script += repeated; // same destination in the same function, different offset
+        // Explicit context: a local receiver expression followed by an
+        // instance property. It must rank ahead of both self assignments.
+        script.push_back(0x5f); script.push_back(0x19);
+        script.push_back(0x00);
+        Put<std::int32_t>(script, 1);
+        Put<std::int32_t>(script, 7);
+        Put<std::int32_t>(script, 0);
+        Put<std::int32_t>(script, -2);
+        Put<std::int32_t>(script, 0); // context skip
+        Put<std::int32_t>(script, 0); // empty result field path
+        Put<std::int32_t>(script, 0); // null result field owner
+        script.append(repeated.substr(1)); // instance field and RHS
         script.push_back(0x53);
         std::string payload;
         for (int i = 0; i < 6; ++i) Put<std::int32_t>(payload, 0);
-        Put<std::int32_t>(payload, 23);
+        Put<std::int32_t>(payload, 56);
         Put<std::int32_t>(payload, static_cast<std::int32_t>(script.size()));
         payload += script;
         for (int i = 0; i < 3; ++i) Put<std::int32_t>(payload, 0);
@@ -1031,14 +1043,16 @@ void TestPakCompatibility()
     CHECK(has(staticReport, "evidence: name_map"));
     CHECK(!has(staticReport, "name    : GetVanityCategoryIconExtra"));
     CHECK(has(staticReport, "verification.causation    : not_established"));
-    CHECK(has(staticReport, "write_scan.related_writes     : 2"));
-    CHECK(has(staticReport, "write_scan.listed_groups  : 1"));
-    CHECK(has(staticReport, "write_scan.represented_assignments : 2"));
-    CHECK(has(staticReport, "occurrences=2"));
+    CHECK(has(staticReport, "write_scan.related_writes     : 3"));
+    CHECK(has(staticReport, "write_scan.listed_groups  : 2"));
+    CHECK(has(staticReport, "write_scan.represented_assignments : 3"));
+    CHECK(has(staticReport, "static_write[1].receiver      : explicit_context_unknown_instance"));
+    CHECK(has(staticReport, "static_write[2].receiver      : current_object"));
+    CHECK(has(staticReport, "static_write[2].memory_offset : 0; disk_offset=0; occurrences=2"));
     CHECK(has(staticReport, "static_mod_rank.total      : 0"));
     CHECK(has(staticReport, "static_write[1].property_owner: /Game/Data/BP_GameData.BP_GameData_C"));
     CHECK(has(staticReport, "static_write[1].property      : VanityIcon"));
-    CHECK(has(staticReport, "static_write[1].memory_offset : 0"));
+    CHECK(has(staticReport, "static_write[1].memory_offset : 22"));
     CHECK(staticReport.find("--- static Blueprint symbol evidence") ==
           staticReport.rfind("--- static Blueprint symbol evidence"));
     // A different report must reuse parsed PAK data, but recompute its own
@@ -1076,9 +1090,9 @@ void TestPakCompatibility()
     const std::string frameReport =
         "--- blueprint call stack (1 frame) ---\n"
         "#0  /Game/Mod/BP_Writes.BP_CustomCosmetics_C:ConfigureCosmetics\n"
-        "     offset : 0x0000 / 0x0017   EX_LetObj\n";
+        "     offset : 0x0000 / 0x0038   EX_LetObj\n";
     const auto frames = symbols::FrameInstructions(frameReport);
-    CHECK(frames.size() == 1 && frames[0].offset == 0 && frames[0].scriptSize == 23);
+    CHECK(frames.size() == 1 && frames[0].offset == 0 && frames[0].scriptSize == 56);
     const auto mapped = analyse("static-mapped.txt", frameReport.c_str());
     CHECK(has(mapped, "frame_map.candidate_copies : 1"));
     CHECK(has(mapped, "frame_map[1].disk_offset   : 0"));
@@ -1088,6 +1102,89 @@ void TestPakCompatibility()
     wrong.replace(wrong.find("EX_LetObj"), 9, "EX_Jump");
     const auto rejectedMapping = analyse("static-wrong-opcode.txt", wrong.c_str());
     CHECK(has(rejectedMapping, "frame_map.candidate_copies : 0"));
+    // Real-shaped merged PAK and independent v1 provenance. Two identical
+    // packages from one mod must not double its per-symbol score. Generated,
+    // mixed and overwritten inputs must never become effective mod ranks.
+    {
+        std::string writeHeader, writePayload;
+        {
+            pak::Reader source(paks / "Writes_P.pak");
+            const auto header = source.Read("fsd/content/mod/bp_writes.uasset");
+            const auto payload = source.Read("fsd/content/mod/bp_writes.uexp");
+            CHECK(!header.empty() && !payload.empty());
+            writeHeader.assign(header.begin(), header.end());
+            writePayload.assign(payload.begin(), payload.end());
+        }
+        fs::remove(paks / "Writes_P.pak");
+        const auto merged = paks / "mods_P.pak";
+        WritePak(merged, "FSD/Content/Mod/", {
+            {"BP_Owned.uasset", validPackage},
+            {"BP_OwnedAgain.uasset", validPackage},
+            {"BP_Mixed.uasset", validPackage}, {"BP_Mixed.uexp", "sidecar"},
+            {"BP_Writes.uasset", writeHeader}, {"BP_Writes.uexp", writePayload}});
+        using nlohmann::json;
+        auto manifest = json::parse(R"({"schema_version":1,"producer":"mintfixed","generated_unix_ms":123,"captured_after_successful_install":true,"source_mods":[{"integration_order":0,"name":"Winning mod","provider":"file","modio_mod_id":null,"modio_file_id":null},{"integration_order":1,"name":"Overwritten mod","provider":"file","modio_mod_id":null,"modio_file_id":null}],"packages":[]})");
+        const auto ms = mintfixed::FileModifiedUnixMs(merged);
+        CHECK(ms.has_value());
+        manifest["installed_pak"] = {{"path", shared::PathUtf8(merged)}, {"exists", true},
+            {"byte_size", fs::file_size(merged)}, {"modified_unix_ms", ms.value_or(0ULL)}};
+        for (const std::string key : {"fsd/content/mod/bp_owned", "fsd/content/mod/bp_ownedagain",
+                                     "fsd/content/mod/bp_mixed", "fsd/content/mod/bp_writes"}) {
+            const bool generated = key.ends_with("bp_writes");
+            const bool mixed = key.ends_with("bp_mixed");
+            json files = json::object();
+            const auto fileRecord = [&](int order) -> json {
+                if (generated) return {{"effective_provider", {{"kind", "generated"}}},
+                                       {"candidates", {{"1", "generated_input"}}}};
+                return {{"effective_provider", {{"kind", "mod"}, {"integration_order", order}}},
+                        {"candidates", {{std::to_string(order), "won"},
+                                        {std::to_string(1 - order), "overwritten"}}}};
+            };
+            files[key + ".uasset"] = fileRecord(0);
+            if (generated || mixed) files[key + ".uexp"] = fileRecord(1);
+            manifest["packages"].push_back({{"package", key},
+                {"status", generated ? "generated" : mixed ? "mixed" : "effective"},
+                {"effective_mod_order", generated || mixed ? json(nullptr) : json(0)},
+                {"files", files}});
+        }
+        const auto directory = exe.parent_path() / "mintfixed-bpcrash";
+        fs::create_directories(directory);
+        { std::ofstream out(directory / "package_ownership.json"); out << manifest.dump(); }
+        CHECK(mintfixed::LoadOwnership(exe).valid);
+        const auto reportWithFrame = reportText +
+            "#2  /Game/Mod/BP_Writes.BP_CustomCosmetics_C:ConfigureCosmetics\n"
+            "     offset : 0x0000 / 0x0038   EX_LetObj\n";
+        const auto owned = analyse("static-owned.txt", reportWithFrame.c_str());
+        CHECK(has(owned, "analysis.ownership        : verified_current_installation"));
+        CHECK(has(owned, "static_mod_rank.total      : 1"));
+        CHECK(has(owned, "static_mod_rank[1].mod : Winning mod (integration_order=0)"));
+        CHECK(!has(owned, "Overwritten mod"));
+        CHECK(has(owned, "; packages=2; distinct_symbols="));
+        CHECK(has(owned, "generated_packages.total  : 1"));
+        CHECK(has(owned, "generated_match[1].package : fsd/content/mod/bp_writes"));
+        CHECK(has(owned, "generated_match[1].ownership : generated"));
+        CHECK(has(owned, "ownership : mixed"));
+        CHECK(has(owned, "generated_write[1].receiver      : explicit_context_unknown_instance"));
+        CHECK(has(owned, "write_scan.listed_groups  : 0"));
+        CHECK(has(owned, "write_scan.generated_groups : 2"));
+        CHECK(has(owned, "frame_map[1].ownership : generated"));
+        CHECK(!has(owned, "frame_map[1].mod"));
+        const auto rankScore = owned.find("static_mod_rank[1].score : ");
+        const auto packageKey = owned.find(".package : fsd/content/mod/bp_owned\n");
+        CHECK(rankScore != std::string::npos && packageKey != std::string::npos);
+        if (rankScore != std::string::npos && packageKey != std::string::npos) {
+            const auto rankStart = rankScore + std::string_view("static_mod_rank[1].score : ").size();
+            const auto packageScore = owned.find(".score   : ", packageKey);
+            CHECK(packageScore != std::string::npos);
+            if (packageScore != std::string::npos) {
+                const auto packageStart = packageScore + std::string_view(".score   : ").size();
+                CHECK(owned.substr(rankStart, owned.find(';', rankStart) - rankStart) ==
+                      owned.substr(packageStart, owned.find('\n', packageStart) - packageStart));
+            }
+        }
+        const auto ownedWarm = analyse("static-owned-warm.txt", reportWithFrame.c_str());
+        CHECK(evidenceOnly(ownedWarm) == evidenceOnly(owned));
+    }
     // Neither fatal nor Blueprint evidence: no compatibility/static section.
     const std::string plainCrash = analyse("plain.txt", "assert  : Assertion failed: x\n");
     CHECK(!has(plainCrash, "--- blueprint compatibility"));
