@@ -558,9 +558,12 @@ The post-exit loader stores parsed resource tables and completed, bounded
 assignment scans per physical PAK in `Binaries/Win64/bpcrash-analysis-cache/`
 (or the directory beside the configured game executable). It recomputes
 crash-specific rankings and ownership on every report. Cache fingerprints
-include canonical PAK path, size, native modification time and hashes of the
-first and last 64 KiB; these are not full content hashes. Parser version changes,
-ordinary PAK replacements and invalid cache files cause a fresh scan. Partial
+include canonical PAK path, size, native modification time and a full-file
+64-bit content hash (change detection, not cryptographic authentication).
+PAKs over 1 GiB or beyond the 4 GiB per-report fingerprint IO budget bypass
+the cache rather than weaken its identity. Fingerprints are checked before
+and after analysis; evidence from a changed archive is discarded. Parser
+version changes, PAK replacements and invalid cache files cause a fresh scan. Partial
 script scans are not cached as complete. Each cache file is limited to 24 MiB;
 old cache files are pruned toward 128 MiB total after successful writes. Cache
 IO failures are nonfatal; the directory can be deleted when the reporter is idle.

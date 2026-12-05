@@ -1269,6 +1269,39 @@ void TestAnalysisCache()
         { std::ofstream out(pak, std::ios::binary | std::ios::app); out << "!"; }
         CHECK(!broken.Save()); // archive changed during analysis
     }
+    // A PAK can be repacked with identical size and restored mtime. A
+    // middle-only edit must invalidate even if its first/last bytes match.
+    const auto large = temp / "large.pak";
+    {
+        std::ofstream out(large, std::ios::binary);
+        out << std::string(200000, 'A');
+    }
+    const auto first = cache::Fingerprint(large);
+    CHECK(first.has_value());
+    const auto time = fs::last_write_time(large);
+    {
+        cache::Archive stored(dir, large);
+        stored.Put(key, entry);
+        CHECK(stored.Save());
+    }
+    {
+        cache::Archive warm(dir, large);
+        CHECK(warm.Find(key));
+        {
+            std::fstream out(large, std::ios::binary | std::ios::in | std::ios::out);
+            out.seekp(100000); out.put('B');
+        }
+        fs::last_write_time(large, time);
+        CHECK(!warm.Verify()); // also detects mutation after a warm lookup
+        CHECK(!warm.Save());
+    }
+    CHECK(cache::Fingerprint(large) != first);
+    cache::Archive replaced(dir, large);
+    CHECK(!replaced.Find(key));
+    std::uint64_t tinyBudget = 8;
+    cache::Archive bypass(dir, large, &tinyBudget);
+    CHECK(!bypass.Enabled() && !bypass.Find(key));
+    CHECK(bypass.Verify()); // normal uncached analysis can still proceed
 }
 
 int main()
