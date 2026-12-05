@@ -522,8 +522,9 @@ After exit, the loader matches active Blueprint frames, typed local object
 references and clearly labelled invalid return-value locals against decoded
 UE4.27 package name maps, imports and exports. It follows bounded resource
 outer chains to report resolved imported identities, distinguishes definitions
-from imports, and gives generic name-map matches lower weight. Symbol rarity
-is measured across successfully inspected package copies. The innermost two
+from imports. Generic engine events are excluded and name-map-only matches
+are counted rather than individually listed. Symbol rarity is measured across
+successfully inspected package copies and used only to prioritize package evidence. The innermost two
 frames receive the highest relevance, the next two medium relevance, and
 later inspected frames lower relevance. Unknown package
 layouts, malformed tables, unsupported entries and scan limits are reported.
@@ -536,9 +537,11 @@ An optional `package_ownership.json` (see
 [the proposed contract](https://github.com/Wasserkleber/mintfixed/pull/19))
 maps packages in the current merged PAK to their original effective mod when
 the fingerprint and source table validate. Generated, mixed and ambiguous
-packages do not get a single owner. The static mod ranking aggregates only
-verified effective owners, using the strongest match per crash symbol across
-all of a mod's matching packages rather than rewarding repeated imports.
+packages do not get a single owner. Qualified export definitions and resolved
+imports for reported frame identities are grouped by evidence kind and source
+mod, in integration order, without a numerical mod score. Non-effective
+package contributors are annotated as such, not identified as the supplier
+of a particular symbol.
 Generated package evidence is listed separately. Mixed, generated and unknown
 packages retain per-file providers and non-discarded candidates. Source-index
 matches are suppressed only when the ledger explicitly records all known
@@ -562,11 +565,12 @@ in the same physical PAK, package, function, declaring field and receiver
 category are grouped with their occurrence count and earliest offset. Explicit
 context writes rank ahead of default-object and current-object writes; within
 those tiers qualified class correlations and crash proximity rank first.
-Generated writes have their own list. All discovered mod ranks, package
-matches, symbol evidence, grouped assignments and candidate instruction
-mappings are included in the static report without top-N display caps.
-Existing package, function, byte and parser work limits still apply;
-coverage counters indicate incomplete scans. Large reports are possible.
+Generated writes have their own list. Display caps apply separately to
+package matches, qualified mod evidence, symbols, grouped assignments and
+frame mappings. Total and omitted counters distinguish output limits from
+analysis work limits. The scanner only finds supported direct assignments;
+native or Lua setters, by-reference struct or array operations, out-parameters,
+data assets and DataTable rows are outside this evidence model.
 
 The static analysis is uncached. Each scan reads the relevant entries from
 the current physical PAKs and checks file size and modification time before
