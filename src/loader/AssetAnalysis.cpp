@@ -7,7 +7,7 @@
 #include "StaticSymbols.h"
 #include "FunctionScript.h"
 #include "../OpcodeNames.h"
-#include "AnalysisCache.h"
+#include <optional>
 #include <iomanip>
 #include <tuple>
 #include <iterator>
@@ -455,8 +455,23 @@ std::vector<std::string> ModsShipping(const mintfixed::Context* context, const s
     return names;
 }
 
-// Scan physical mod PAKs, independently of any mod manager. The optional
-// ledger names only the verified merged PAK's original effective owner.
+// Lightweight change detection for an uncached read. This is not a content
+// identity or proof of the PAK loaded by the crashed process.
+struct PakStamp {
+    std::uintmax_t size;
+    fs::file_time_type modified;
+    bool operator==(const PakStamp&) const = default;
+};
+std::optional<PakStamp> ReadPakStamp(const fs::path& path) {
+    std::error_code ec;
+    const auto size = fs::file_size(path, ec);
+    if (ec) return std::nullopt;
+    const auto modified = fs::last_write_time(path, ec);
+    if (ec) return std::nullopt;
+    return PakStamp{size, modified};
+}
+
+// Scan physical mod PAKs, independently of any mod manager.
 std::string AnalyzeStaticSymbols(const std::string& report, const fs::path& gameExe,
                                  const std::vector<fs::path>& extraPaks,
                                  const mintfixed::LoadedOwnership& ownership,
@@ -509,11 +524,18 @@ std::string AnalyzeStaticSymbols(const std::string& report, const fs::path& game
     std::size_t writePackages = 0, writePackagesSkipped = 0, functionAttempts = 0,
                 scriptsDecoded = 0, scriptsUnavailable = 0, writeBytes = 0, writeCount = 0;
     bool writeCapped = false;
-    std::size_t tableHits = 0, tableMisses = 0, scanHits = 0, savedArchives = 0,
-                uncachedPaks = 0, changedPaks = 0;
-    std::uint64_t fingerprintIO = cache::kMaxFingerprintIO;
-    const auto cacheDirectory = gameExe.parent_path() / "bpcrash-analysis-cache";
-    try { cache::Prune(cacheDirectory, {}); } catch (const std::exception&) {}
+    std::size_t changedPaks = 0, discardedHeaders = 0, discardedBytes = 0, notParsed = 0;
+    struct Assignment {
+        std::string function, owner, property;
+        bytecode::Receiver receiver;
+        std::size_t diskOffset, memoryOffset;
+    };
+    const auto ownPackageFor = [&](const std::string& key) {
+        const auto root = project + "/content/";
+        if (key.starts_with(root)) return std::string("/Game/") + key.substr(root.size());
+        if (key.starts_with("engine/content/")) return std::string("/Engine/") + key.substr(15);
+        return std::string{};
+    };
     const auto packageOwner = [&](const std::string& key, bool isMerged) {
         return isMerged ? ownership.Find(key) : nullptr;
     };
@@ -571,7 +593,7 @@ std::string AnalyzeStaticSymbols(const std::string& report, const fs::path& game
             destination.emplace_hint(at, std::move(value));
         }
     };
-    const auto collect = [&](WriteGroups& destination, const cache::Assignment& assignment,
+    const auto collect = [&](WriteGroups& destination, const Assignment& assignment,
                              const fs::path& path, const std::string& key, bool isMerged) {
         auto [correlation, relevance] = ownerCorrelation(assignment.owner);
         if (correlation.empty()) return;
@@ -580,22 +602,99 @@ std::string AnalyzeStaticSymbols(const std::string& report, const fs::path& game
                     std::move(correlation), assignment.receiver,
                     assignment.diskOffset, assignment.memoryOffset, isMerged, generated(key, isMerged), relevance});
     };
+    // Map exact stack frames before any general symbol scan. Broad name
+    // matches must not consume this independent work budget.
+    constexpr std::size_t kMaxFramePackages = 128, kMaxFrameFunctions = 512,
+                          kMaxFrameBytes = 32 * 1024 * 1024;
+    std::size_t framePaks = 0, frameUnreadable = 0, framePackages = 0,
+                frameFunctions = 0, frameDecoded = 0, frameFailures = 0, frameBytes = 0;
+    bool frameCapped = false;
+    std::set<std::string> frameKeys;
+    for (const auto& frame : frameInstructions)
+        frameKeys.insert(shared::PackageKey(frame.identity, project));
+    for (const auto& path : paks) {
+        if (frameKeys.empty()) break;
+        if (framePaks >= kMaxPaks || frameCapped) { frameCapped = true; break; }
+        ++framePaks;
+        const auto before = ReadPakStamp(path);
+        pak::Reader reader(path);
+        if (!reader.Ok() || !before) { ++frameUnreadable; continue; }
+        std::error_code ec;
+        const bool isMerged = fs::equivalent(path, merged, ec) && !ec;
+        std::vector<std::string> headers;
+        for (const auto& [file, entry] : reader.Files())
+            if ((file.ends_with(".uasset") || file.ends_with(".umap")) &&
+                frameKeys.contains(shared::PackageKey(file, project))) headers.push_back(file);
+        std::sort(headers.begin(), headers.end());
+        std::vector<FrameMapping> localMappings;
+        for (const auto& file : headers) {
+            if (framePackages >= kMaxFramePackages || frameBytes >= kMaxFrameBytes ||
+                frameFunctions >= kMaxFrameFunctions) { frameCapped = true; break; }
+            ++framePackages;
+            const auto key = shared::PackageKey(file, project);
+            const auto ownPackage = ownPackageFor(key);
+            const auto data = reader.Read(file);
+            if (data.size() > kMaxFrameBytes - frameBytes) { frameCapped = true; break; }
+            frameBytes += data.size();
+            const auto tables = package::Parse(data);
+            if (!tables) { ++frameFailures; continue; }
+            const auto functions = package::FindFunctions(*tables, ownPackage);
+            std::vector<char> sidecar;
+            std::optional<std::span<const char>> split;
+            const auto sidecarFile = file.substr(0, file.find_last_of('.')) + ".uexp";
+            if (reader.Files().contains(sidecarFile)) {
+                if (data.size() != tables->headerSize) { ++frameFailures; continue; }
+                sidecar = reader.Read(sidecarFile);
+                if (sidecar.empty()) { ++frameFailures; continue; }
+                if (sidecar.size() > kMaxFrameBytes - frameBytes) { frameCapped = true; break; }
+                frameBytes += sidecar.size();
+                split = std::span<const char>(sidecar);
+            }
+            for (const auto& function : functions) {
+                const auto identity = symbols::Folded(function.identity);
+                if (std::none_of(frameInstructions.begin(), frameInstructions.end(), [&](const auto& frame) {
+                    return identity == symbols::Folded(frame.identity);
+                })) continue;
+                if (frameFunctions >= kMaxFrameFunctions || frameBytes >= kMaxFrameBytes) {
+                    frameCapped = true; break;
+                }
+                ++frameFunctions;
+                const auto payload = package::FunctionPayload(*tables, function, data, split);
+                if (!payload) { ++frameFailures; continue; }
+                if (payload->size() > kMaxFrameBytes - frameBytes) { frameCapped = true; break; }
+                frameBytes += payload->size();
+                const auto script = bytecode::FunctionReader(*payload, *tables).ReadScript();
+                if (!script) { ++frameFailures; continue; }
+                const auto decoded = bytecode::Walker(script->bytes, *tables, script->memorySize).Run();
+                if (!decoded.complete) { ++frameFailures; continue; }
+                ++frameDecoded;
+                for (const auto& frame : frameInstructions) {
+                    if (identity != symbols::Folded(frame.identity) || script->memorySize != frame.scriptSize)
+                        continue;
+                    const auto* expression = bytecode::AtMemoryOffset(decoded, frame.offset);
+                    if (!expression || frame.opcode != bytecode::OpName(expression->opcode)) continue;
+                    localMappings.push_back({path, key, function.identity, frame.opcode, frame.frame,
+                        expression->diskOffset, expression->memoryOffset, isMerged});
+                }
+            }
+        }
+        if (ReadPakStamp(path) != before) { ++frameUnreadable; continue; }
+        for (auto& mapping : localMappings) frameMappings.push_back(std::move(mapping));
+    }
+    mappedCopies = frameMappings.size();
+
     for (const auto& path : paks) {
         if (paksRead >= kMaxPaks || capped) { capped = true; break; }
         ++paksRead;
-        // Capture the fingerprint before opening the PAK reader, not after.
-        // Save rechecks it so a replaced archive cannot seed the cache.
-        cache::Archive archive(cacheDirectory, path, &fingerprintIO);
-        if (!archive.Enabled()) ++uncachedPaks;
+        const auto before = ReadPakStamp(path);
         pak::Reader reader(path);
-        if (!reader.Ok()) { ++skipped; continue; }
+        if (!reader.Ok() || !before) { ++skipped; continue; }
         std::error_code ec;
         const bool isMerged = fs::equivalent(path, merged, ec) && !ec;
         const auto hitStart = hits.size();
         WriteGroups archiveWrites(byKey);
-        std::vector<FrameMapping> archiveMappings;
-        const auto mappingCountStart = mappedCopies;
         const auto inspectedStart = inspected, decodedStart = scriptsDecoded;
+        const auto attemptedStart = attempted, bytesStart = bytes, notParsedStart = notParsed;
         const auto writeCountStart = writeCount;
         std::vector<std::string> headers;
         for (const auto& [file, entry] : reader.Files())
@@ -603,37 +702,20 @@ std::string AnalyzeStaticSymbols(const std::string& report, const fs::path& game
         std::sort(headers.begin(), headers.end());
         for (const auto& file : headers) {
             if (attempted >= kMaxPackages || bytes >= kMaxHeaderBytes) { capped = true; break; }
+            if (reader.Files().at(file) < 0) { ++attempted; ++notParsed; continue; }
+            auto data = reader.Read(file);
+            if (data.size() > kMaxHeaderBytes - bytes) { capped = true; break; }
             ++attempted;
-            // A rejected or ambiguous index entry must never be revived by cache data.
-            if (reader.Files().at(file) < 0) continue;
-            auto entry = archive.Find(file);
-            std::vector<char> data;
-            if (entry) {
-                ++tableHits;
-                if (entry->headerBytes > kMaxHeaderBytes - bytes) { capped = true; break; }
-            } else {
-                ++tableMisses;
-                data = reader.Read(file);
-                if (data.size() > kMaxHeaderBytes - bytes) { capped = true; break; }
-                auto parsed = package::Parse(data);
-                if (!parsed) { bytes += data.size(); continue; }
-                entry.emplace();
-                entry->headerBytes = data.size();
-                entry->tables = std::move(*parsed);
-                archive.Put(file, *entry);
-            }
-            bytes += entry->headerBytes;
-            const auto* tables = &entry->tables;
+            bytes += data.size();
+            auto parsed = package::Parse(data);
+            if (!parsed) { ++notParsed; continue; }
+            const auto* tables = &*parsed;
             const auto key = shared::PackageKey(file, project);
-            if (key.empty()) continue;
+            if (key.empty()) { ++notParsed; continue; }
             ++inspected;
-            const auto root = project + "/content/";
-            std::string ownPackage;
-            if (key.starts_with(root)) ownPackage = "/Game/" + key.substr(root.size());
-            else if (key.starts_with("engine/content/")) ownPackage = "/Engine/" + key.substr(15);
+            const auto ownPackage = ownPackageFor(key);
             auto matches = matcher.MatchTables(*tables, ownPackage);
-            const bool framePackage = std::any_of(frameInstructions.begin(), frameInstructions.end(),
-                [&](const auto& frame) { return shared::PackageKey(frame.identity, project) == key; });
+            const bool framePackage = frameKeys.contains(key);
             if (matches.empty() && !framePackage) continue;
             if (!matches.empty()) {
                 for (const auto& match : matches) ++frequencies[match.symbol];
@@ -646,29 +728,6 @@ std::string AnalyzeStaticSymbols(const std::string& report, const fs::path& game
                 writeCapped = true; ++writePackagesSkipped; continue;
             }
             ++writePackages;
-            // Charge the same logical work limits for a warm scan as a cold
-            // scan, so reuse cannot expand coverage or change rankings.
-            // A cached assignment summary has no expression boundaries.
-            // Re-decode exact frame packages to map the current report.
-            if (!framePackage && entry->scan && entry->scan->functions == functions.size() &&
-                entry->scan->functions <= kMaxFunctions - functionAttempts &&
-                entry->scan->workBytes < kMaxWriteBytes - writeBytes) {
-                ++scanHits;
-                functionAttempts += entry->scan->functions;
-                scriptsDecoded += entry->scan->functions;
-                writeBytes += entry->scan->workBytes;
-                for (const auto& assignment : entry->scan->writes) collect(archiveWrites, assignment, path, key, isMerged);
-                continue;
-            }
-            const auto workStart = writeBytes;
-            const auto attemptsStart = functionAttempts;
-            const auto unavailableStart = scriptsUnavailable;
-            cache::WriteScan completed;
-            bool cacheable = true;
-            if (data.empty()) {
-                data = reader.Read(file);
-                if (data.size() != entry->headerBytes) { ++writePackagesSkipped; continue; }
-            }
             std::vector<char> sidecar;
             std::optional<std::span<const char>> split;
             const auto sidecarFile = file.substr(0, file.find_last_of('.')) + ".uexp";
@@ -686,9 +745,6 @@ std::string AnalyzeStaticSymbols(const std::string& report, const fs::path& game
                 writeBytes += sidecar.size();
                 split = std::span<const char>(sidecar);
             }
-            // Never mix the header with an export sidecar from another PAK.
-            // Decode each function independently; one malformed function
-            // must not suppress all other static or crash evidence.
             for (const auto& function : functions) {
                 if (functionAttempts >= kMaxFunctions || writeBytes >= kMaxWriteBytes) {
                     writeCapped = true; break;
@@ -696,8 +752,6 @@ std::string AnalyzeStaticSymbols(const std::string& report, const fs::path& game
                 ++functionAttempts;
                 const auto payload = package::FunctionPayload(*tables, function, data, split);
                 if (!payload) { ++scriptsUnavailable; continue; }
-                // Count processed payload bytes too (even for inline or
-                // repeated ranges). Bounds total decoding work, not just IO.
                 if (payload->size() > kMaxWriteBytes - writeBytes) {
                     writeCapped = true; ++scriptsUnavailable; break;
                 }
@@ -707,21 +761,9 @@ std::string AnalyzeStaticSymbols(const std::string& report, const fs::path& game
                 const auto decoded = bytecode::Walker(script->bytes, *tables, script->memorySize).Run();
                 if (!decoded.complete) { ++scriptsUnavailable; continue; }
                 ++scriptsDecoded;
-                if (framePackage) {
-                    const auto identity = symbols::Folded(function.identity);
-                    for (const auto& frame : frameInstructions) {
-                        if (identity != symbols::Folded(frame.identity) || script->memorySize != frame.scriptSize)
-                            continue;
-                        const auto* expression = bytecode::AtMemoryOffset(decoded, frame.offset);
-                        if (!expression || frame.opcode != bytecode::OpName(expression->opcode)) continue;
-                        ++mappedCopies;
-                        archiveMappings.push_back({path, key, function.identity, frame.opcode, frame.frame,
-                            expression->diskOffset, expression->memoryOffset, isMerged});
-                    }
-                }
                 for (const auto& write : decoded.writes) {
-                    if (write.destination.receiver == bytecode::Receiver::PersistentFrame) continue;
-                    if (write.destination.receiver == bytecode::Receiver::Local) continue;
+                    if (write.destination.receiver == bytecode::Receiver::PersistentFrame ||
+                        write.destination.receiver == bytecode::Receiver::Local) continue;
                     const auto owner = tables->Identity(write.destination.field.owner, ownPackage);
                     if (owner.empty()) continue;
                     std::string property;
@@ -732,46 +774,27 @@ std::string AnalyzeStaticSymbols(const std::string& report, const fs::path& game
                         if (property.size() > 1024) break;
                     }
                     if (property.empty()) continue;
-                    cache::Assignment assignment{function.identity, owner, std::move(property),
+                    Assignment assignment{function.identity, owner, std::move(property),
                         write.destination.receiver, write.diskOffset, write.memoryOffset};
                     collect(archiveWrites, assignment, path, key, isMerged);
-                    if (completed.writes.size() < cache::kMaxWrites && cacheable)
-                        completed.writes.push_back(std::move(assignment));
-                    else {
-                        cacheable = false;
-                        completed.writes.clear();
-                    }
                 }
             }
-            // Never cache a partial or unavailable scan as a complete one.
-            if (cacheable && functionAttempts - attemptsStart == functions.size() &&
-                scriptsUnavailable == unavailableStart) {
-                completed.functions = functions.size();
-                completed.workBytes = writeBytes - workStart;
-                entry->scan = std::move(completed);
-                archive.Put(file, *entry);
-            }
         }
-        if (!archive.Verify()) {
-            // Do not mix evidence from two installations, or leave
-            // discarded names in the corpus rarity denominator.
+        if (ReadPakStamp(path) != before) {
             ++changedPaks;
             for (std::size_t i = hitStart; i < hits.size(); ++i)
                 for (const auto& match : hits[i].matches) --frequencies[match.symbol];
             hits.resize(hitStart);
             writeCount = writeCountStart;
-            mappedCopies = mappingCountStart;
+            discardedHeaders += attempted - attemptedStart;
+            discardedBytes += bytes - bytesStart;
+            notParsed = notParsedStart;
             inspected = inspectedStart;
             scriptsUnavailable += scriptsDecoded - decodedStart;
             scriptsDecoded = decodedStart;
         } else {
             writes.merge(archiveWrites);
-            // Normally disjoint physical PAK keys; merge any overlapping
-            // keys defensively, preserving counts and the example offset.
             for (const auto& write : archiveWrites) retainWrite(writes, write);
-            for (auto& mapping : archiveMappings)
-                frameMappings.push_back(std::move(mapping));
-            if (archive.Save()) ++savedArchives;
         }
     }
     for (auto& hit : hits)
@@ -830,14 +853,10 @@ std::string AnalyzeStaticSymbols(const std::string& report, const fs::path& game
     out << "analysis.paks_unreadable  : " << skipped << "\n";
     out << "analysis.headers_read     : " << inspected << " of " << attempted << "\n";
     out << "analysis.header_bytes     : " << bytes << "\n";
-    out << "cache.table_hits          : " << tableHits << "\n";
-    out << "cache.table_misses        : " << tableMisses << "\n";
-    out << "cache.write_scan_hits     : " << scanHits << "\n";
-    out << "cache.archives_saved      : " << savedArchives << "\n";
-    out << "cache.bypassed_paks       : " << uncachedPaks << "\n";
-    out << "cache.fingerprint_io_budget_used : " << cache::kMaxFingerprintIO - fingerprintIO << "\n";
     out << "analysis.paks_changed_or_unverified : " << changedPaks << "\n";
-    out << "analysis.headers_not_parsed : " << attempted - inspected << "\n";
+    out << "analysis.headers_discarded : " << discardedHeaders << "\n";
+    out << "analysis.header_bytes_discarded : " << discardedBytes << "\n";
+    out << "analysis.headers_not_parsed : " << notParsed << "\n";
     out << "analysis.ownership        : " << (ownership.valid ? "verified_current_installation" :
         ownership.stale ? "stale" : ownership.present ? "invalid" : "unavailable") << "\n";
     if (ownership.present && !ownership.valid)
@@ -936,6 +955,14 @@ std::string AnalyzeStaticSymbols(const std::string& report, const fs::path& game
     out << "verdict                   : " << (hits.empty() ? "no_name_matches_in_inspected_headers" :
         "potential_static_relationships") << "\n";
     out << "frame_map.scope           : inspected_mod_pak_copies_only\n";
+    out << "frame_map.coverage        : " << (frameInstructions.empty() ? "no_frame_offsets" :
+        frameCapped ? "capped" : frameUnreadable || frameFailures ? "partial" : "inspected_mod_pak_copies") << "\n";
+    out << "frame_map.paks_attempted  : " << framePaks << " of " << paks.size() << "\n";
+    out << "frame_map.paks_unreadable : " << frameUnreadable << "\n";
+    out << "frame_map.packages_attempted : " << framePackages << "\n";
+    out << "frame_map.functions_attempted : " << frameFunctions << "\n";
+    out << "frame_map.functions_decoded : " << frameDecoded << "\n";
+    out << "frame_map.decode_failures : " << frameFailures << "\n";
     out << "frame_map.frames_with_offsets : " << frameInstructions.size() << "\n";
     out << "frame_map.candidate_copies : " << mappedCopies << "\n";
     for (std::size_t i = 0; i < frameMappings.size(); ++i) {

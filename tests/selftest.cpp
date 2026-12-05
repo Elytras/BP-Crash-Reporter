@@ -35,7 +35,6 @@ name pool is enough to catch that.
 #include "../src/loader/StaticSymbols.h"
 #include "../src/loader/FunctionPackage.h"
 #include "../src/loader/FunctionScript.h"
-#include "../src/loader/AnalysisCache.h"
 #include <nlohmann/json.hpp>
 
 using namespace bpc;
@@ -1068,22 +1067,14 @@ void TestPakCompatibility()
     CHECK(has(staticReport, "static_write[1].memory_offset : 22"));
     CHECK(staticReport.find("--- static Blueprint symbol evidence") ==
           staticReport.rfind("--- static Blueprint symbol evidence"));
-    // A different report must reuse parsed PAK data, but recompute its own
-    // ranking, class correlation and ownership. Do not compare timestamps
-    // or cache diagnostics, which legitimately differ between runs.
-    // Earlier fatal-only analysis may populate unrelated resource tables;
-    // this fixture's cosmetics packages were added afterwards.
-    CHECK(has(staticReport, "cache.write_scan_hits     : 0\n"));
-    const auto warm = analyse("static-warm.txt", reportText.c_str());
-    CHECK(!has(warm, "cache.table_hits          : 0\n"));
-    CHECK(has(warm, "cache.write_scan_hits     : 1\n"));
+    // Independent scans of the same input must produce equivalent evidence.
+    const auto warm = analyse("static-repeat.txt", reportText.c_str());
     const auto evidenceOnly = [](const std::string& report) {
         const auto start = report.find("--- static Blueprint symbol evidence");
         if (start == std::string::npos) return std::string{};
         std::istringstream input(report.substr(start));
         std::string result, line;
         while (std::getline(input, line)) {
-            if (line.starts_with("cache.")) continue;
             // Another analysis section may follow; it is not part of this test.
             if (line.starts_with("--- ") && !line.starts_with("--- static Blueprint")) break;
             result += line + "\n";
@@ -1092,8 +1083,7 @@ void TestPakCompatibility()
     };
     CHECK(!evidenceOnly(staticReport).empty());
     CHECK(evidenceOnly(warm) == evidenceOnly(staticReport));
-    // The persistent assignment index contains all supported destinations,
-    // not the previous crash's class filter.
+    // A different crash must not inherit the previous crash's class filter.
     const std::string differentReport =
         "--- blueprint call stack (1 frame) ---\n"
         "#0  /Game/Other/Unrelated.Unrelated_C:ConfigureCosmetics\n";
@@ -1108,6 +1098,8 @@ void TestPakCompatibility()
     CHECK(frames.size() == 1 && frames[0].offset == 0 && frames[0].scriptSize == 56);
     const auto mapped = analyse("static-mapped.txt", frameReport.c_str());
     CHECK(has(mapped, "frame_map.candidate_copies : 1"));
+    CHECK(has(mapped, "frame_map.coverage        : inspected_mod_pak_copies"));
+    CHECK(has(mapped, "frame_map.functions_attempted : 1"));
     CHECK(has(mapped, "frame_map[1].disk_offset   : 0"));
     CHECK(has(mapped, "frame_map[1].ownership : physical_pak_only"));
     CHECK(has(mapped, "frame_map[1].verification  : matching_identity_size_opcode_not_loaded_copy_proof"));
@@ -1412,122 +1404,8 @@ void TestStaticBytecode()
 }
 
 
-void TestAnalysisCache()
-{
-    namespace fs = std::filesystem;
-    const auto unique = std::chrono::steady_clock::now().time_since_epoch().count();
-    const auto temp = fs::temp_directory_path() / ("bpcrash-analysis-cache-test-" + std::to_string(unique));
-    struct Cleanup { fs::path path; ~Cleanup() { std::error_code ec; fs::remove_all(path, ec); } } cleanup{temp};
-    fs::create_directories(temp);
-    const auto pak = temp / "mods.pak";
-    const auto dir = temp / "cache";
-    { std::ofstream out(pak, std::ios::binary); out << "fixture bytes"; }
-    const std::string key = "fsd/content/test.uasset";
-    cache::Entry entry;
-    entry.headerBytes = entry.tables.headerSize = 100;
-    entry.tables.names = {"None", "BP_Test_C", "Texture"};
-    entry.tables.editorFiltered = true;
-    package::Export item;
-    item.objectName = {1, 0};
-    entry.tables.exports.push_back(item);
-    entry.scan.emplace();
-    entry.scan->functions = 1;
-    entry.scan->workBytes = 80;
-    entry.scan->writes.push_back({"/Game/Test.BP_Test_C.F", "/Game/Test.BP_Test_C", "Texture",
-                                 bytecode::Receiver::CurrentObject, 1, 2});
-    const auto encoded = cache::Encode(entry);
-    CHECK(!encoded.empty());
-    const auto decoded = cache::Decode(encoded);
-    CHECK(decoded && decoded->scan && decoded->scan->writes.size() == 1);
-    if (decoded && decoded->scan && !decoded->scan->writes.empty()) {
-        CHECK(decoded->tables.names == entry.tables.names);
-        CHECK(decoded->scan->writes[0].property == "Texture");
-        CHECK(decoded->scan->writes[0].memoryOffset == 2);
-    }
-    for (std::size_t n = 0; n < encoded.size(); ++n)
-        CHECK(!cache::Decode(std::span<const char>(encoded).first(n)));
-    {
-        cache::Archive cold(dir, pak);
-        CHECK(!cold.Find(key));
-        cold.Put(key, entry);
-        CHECK(cold.Save());
-    }
-    {
-        cache::Archive warm(dir, pak);
-        const auto hit = warm.Find(key);
-        CHECK(hit && hit->scan && hit->scan->functions == 1);
-        CHECK(!warm.Find("other.uasset"));
-        CHECK(!warm.Save());
-        entry.scan.reset();
-        warm.Put(key, entry);
-        CHECK(warm.Save()); // atomic replacement of an existing cache
-    }
-    {
-        cache::Archive warm(dir, pak);
-        const auto hit = warm.Find(key);
-        CHECK(hit && !hit->scan);
-    }
-    // Same-size replacement even when mtime is restored: sampled bytes differ.
-    const auto originalTime = fs::last_write_time(pak);
-    { std::ofstream out(pak, std::ios::binary | std::ios::trunc); out << "differentbyte"; }
-    fs::last_write_time(pak, originalTime);
-    {
-        cache::Archive stale(dir, pak);
-        CHECK(!stale.Find(key));
-        stale.Put(key, entry);
-        CHECK(stale.Save());
-    }
-    // Corruption of the persisted cache must cause a miss, not a crash.
-    for (const auto& file : fs::directory_iterator(dir)) {
-        if (!cache::CacheName(file.path())) continue;
-        std::fstream out(file.path(), std::ios::in | std::ios::out | std::ios::binary);
-        out.put('X');
-    }
-    {
-        cache::Archive broken(dir, pak);
-        CHECK(!broken.Find(key));
-        broken.Put(key, entry);
-        { std::ofstream out(pak, std::ios::binary | std::ios::app); out << "!"; }
-        CHECK(!broken.Save()); // archive changed during analysis
-    }
-    // A PAK can be repacked with identical size and restored mtime. A
-    // middle-only edit must invalidate even if its first/last bytes match.
-    const auto large = temp / "large.pak";
-    {
-        std::ofstream out(large, std::ios::binary);
-        out << std::string(200000, 'A');
-    }
-    const auto first = cache::Fingerprint(large);
-    CHECK(first.has_value());
-    const auto time = fs::last_write_time(large);
-    {
-        cache::Archive stored(dir, large);
-        stored.Put(key, entry);
-        CHECK(stored.Save());
-    }
-    {
-        cache::Archive warm(dir, large);
-        CHECK(warm.Find(key));
-        {
-            std::fstream out(large, std::ios::binary | std::ios::in | std::ios::out);
-            out.seekp(100000); out.put('B');
-        }
-        fs::last_write_time(large, time);
-        CHECK(!warm.Verify()); // also detects mutation after a warm lookup
-        CHECK(!warm.Save());
-    }
-    CHECK(cache::Fingerprint(large) != first);
-    cache::Archive replaced(dir, large);
-    CHECK(!replaced.Find(key));
-    std::uint64_t tinyBudget = 8;
-    cache::Archive bypass(dir, large, &tinyBudget);
-    CHECK(!bypass.Enabled() && !bypass.Find(key));
-    CHECK(bypass.Verify()); // normal uncached analysis can still proceed
-}
-
 int main()
 {
-    TestAnalysisCache();
     TestStaticBytecode();
     TestBitfix();
     TestBlueprintRefs();
