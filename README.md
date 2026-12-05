@@ -573,3 +573,9 @@ The static scanner treats case-colliding PAK entries as unreadable and rejects
 invalid index ranges and zlib checksums. Reported assignment candidates are
 ordered by qualified class matches before short-name matches; they are not
 probabilities or a determination of runtime causation.
+
+For exact stack-frame packages in the inspected mod PAKs, the decoder also
+compares the function identity, reported runtime script size and opcode before
+showing a candidate disk offset. This does not verify which copy was actually
+loaded. Vanilla-only frames are not mapped by this mod scan; cached assignment
+summaries are bypassed for these exact frame packages to recover boundaries.
