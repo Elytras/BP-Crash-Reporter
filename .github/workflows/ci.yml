@@ -23,10 +23,12 @@ jobs:
 
   linux:
     runs-on: ubuntu-24.04
+    # 24.04's clang 18 with mingw's libstdc++ 13 links std::type_info::operator== twice; 26.04's pair links.
+    container: ubuntu:26.04
     steps:
       - uses: actions/checkout@v4
       - name: Install toolchain
-        run: sudo apt-get update && sudo apt-get install -y clang mingw-w64 ninja-build
+        run: apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y g++ clang mingw-w64 cmake ninja-build
       - name: Cross-build the Windows PE pair (mingw + clang)
         run: |
           cmake -B build-linux -G Ninja -DCMAKE_TOOLCHAIN_FILE=cmake/linux-mingw-clang.toolchain.cmake
