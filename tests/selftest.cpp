@@ -34,6 +34,7 @@ name pool is enough to catch that.
 #include "../src/loader/PakContent.h"
 #include "../src/loader/StaticSymbols.h"
 #include "../src/loader/FunctionPackage.h"
+#include "../src/loader/FunctionScript.h"
 #include <nlohmann/json.hpp>
 
 using namespace bpc;
@@ -1050,8 +1051,76 @@ void TestBitfix()
     std::printf("bitfix ok\n");
 }
 
+
+void TestStaticBytecode()
+{
+    using namespace bpc;
+    package::Tables tables;
+    tables.names = {"None", "Texture", "SomeLocal", "Owner"};
+    tables.exports.resize(1);
+    tables.exports[0].objectName = {3, 0};
+    tables.editorFiltered = true;
+    const auto path = [](std::string& data, std::int32_t name) {
+        Put<std::int32_t>(data, 1);
+        Put<std::int32_t>(data, name);
+        Put<std::int32_t>(data, 0);
+        Put<std::int32_t>(data, 1);
+    };
+    std::string script;
+    script.push_back(0x5f); // LetObj
+    script.push_back(0x01); path(script, 1); // InstanceVariable
+    script.push_back(0x2a); // NoObject
+    script.push_back(0x14); // LetBool
+    script.push_back(0x00); path(script, 2); // LocalVariable
+    script.push_back(0x27); // True
+    script.push_back(0x21); // NameConst (8 disk, 12 memory)
+    Put<std::int32_t>(script, 1); Put<std::int32_t>(script, 0);
+    script.push_back(0x20); Put<std::int32_t>(script, 1); // ObjectConst
+    script.push_back(0x6a); // InstrumentationEvent
+    script.push_back(0x53);
+    const auto span = [](const std::string& s) { return std::span<const char>(s.data(), s.size()); };
+    constexpr std::size_t memorySize = 11 + 11 + 13 + 9 + 2 + 1;
+    auto decoded = bytecode::Walker(span(script), tables, memorySize).Run();
+    CHECK(decoded.complete && decoded.writes.size() == 1);
+    if (!decoded.writes.empty()) {
+        CHECK(decoded.writes[0].destination.field.segments[0] == "Texture");
+        CHECK(decoded.writes[0].memoryOffset == 0);
+        CHECK(decoded.writes[0].destination.receiver == bytecode::Receiver::CurrentObject);
+    }
+    const auto* name = bytecode::AtMemoryOffset(decoded, 22);
+    CHECK(name && name->opcode == 0x21 && name->diskOffset == 38);
+    CHECK(!bytecode::AtMemoryOffset(decoded, 23));
+    CHECK(!bytecode::Walker(span(script), tables, memorySize - 1).Run().complete);
+    for (std::size_t i = 0; i < script.size(); ++i)
+        CHECK(!bytecode::Walker(span(script).first(i), tables, memorySize).Run().complete);
+    auto malformed = script;
+    malformed.back() = static_cast<char>(0xff);
+    auto failed = bytecode::Walker(span(malformed), tables, memorySize).Run();
+    CHECK(!failed.complete && failed.writes.empty() && failed.expressions.empty());
+    // Tagged cooked function with one FProperty definition and a strict trailer.
+    std::string payload;
+    const auto i32 = [&](std::int32_t n) { Put<std::int32_t>(payload, n); };
+    i32(0); i32(0); // None tag
+    i32(0); // no GUID
+    i32(0); // super
+    i32(0); // children
+    i32(0); // properties
+    i32(static_cast<std::int32_t>(memorySize));
+    i32(static_cast<std::int32_t>(script.size()));
+    payload += script;
+    i32(0); i32(0); i32(0); // flags, event graph, offset
+    auto view = bytecode::FunctionReader(span(payload), tables).ReadScript();
+    CHECK(view && view->memorySize == memorySize && view->bytes.size() == script.size());
+    if (view) CHECK(bytecode::Walker(view->bytes, tables, view->memorySize).Run().complete);
+    payload.push_back(0);
+    CHECK(!bytecode::FunctionReader(span(payload), tables).ReadScript());
+    tables.unversionedProperties = true;
+    CHECK(!bytecode::FunctionReader(span(payload), tables).ReadScript());
+}
+
 int main()
 {
+    TestStaticBytecode();
     TestBitfix();
     TestBlueprintRefs();
     TestNames();

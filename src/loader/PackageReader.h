@@ -101,7 +101,7 @@ struct Tables {
     std::vector<Import> imports;
     std::vector<Export> exports;
     std::size_t headerSize = 0;
-    bool unversioned = false, editorFiltered = false;
+    bool unversioned = false, editorFiltered = false, unversionedProperties = false;
 
     bool Valid(Name n) const {
         return n.index >= 0 && static_cast<std::size_t>(n.index) < names.size() && n.number >= 0;
@@ -224,6 +224,7 @@ inline std::optional<Tables> Parse(const std::vector<char>& bytes) {
     tables.unversioned = version == 0;
     if (!c.FString(folder) || !c.Read(flags)) return std::nullopt;
     tables.editorFiltered = (flags & 0x80000000u) != 0;
+    tables.unversionedProperties = (flags & 0x2000u) != 0;
     Region names, gather, exports, imports, soft;
     std::int32_t depends = 0, searchable = 0, thumbnail = 0;
     if (!ReadRegion(c, names) || (!tables.editorFiltered && !c.FString(localization)) ||
