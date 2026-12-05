@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cmath>
+#include <charconv>
 #include <map>
 #include <regex>
 #include <set>
@@ -104,6 +105,56 @@ inline std::vector<Symbol> FromReport(const std::string& report) {
         return a.relevance > b.relevance;
     });
     if (result.size() > kMaxSymbols) result.resize(kMaxSymbols);
+    return result;
+}
+
+// Keep full frame identities and reported script sizes separately from
+// short-name ranking. ExecuteUbergraph names are noisy ranking symbols but
+// remain valid exact offset-mapping targets.
+struct FrameInstruction {
+    std::size_t frame = 0, offset = 0, scriptSize = 0;
+    std::string identity, opcode;
+};
+
+inline std::vector<FrameInstruction> FrameInstructions(const std::string& report) {
+    constexpr std::size_t limit = 16;
+    std::vector<FrameInstruction> result;
+    std::optional<FrameInstruction> current;
+    const std::regex frame(R"(^#([0-9]+)\s+(/(?:Game|Engine)/[A-Za-z0-9_./-]+\.[A-Za-z0-9_]+):([A-Za-z0-9_]+)\s*$)");
+    const std::regex instruction(R"(^\s*offset\s*:\s*0x([0-9a-fA-F]+)\s*/\s*0x([0-9a-fA-F]+)\s+(EX_[A-Za-z0-9_]+)(?:\s|$))");
+    const auto number = [](const std::string& text, int base, std::size_t& out) {
+        const auto parsed = std::from_chars(text.data(), text.data() + text.size(), out, base);
+        return parsed.ec == std::errc{} && parsed.ptr == text.data() + text.size();
+    };
+    bool inStack = false;
+    std::istringstream input(report);
+    for (std::string line; result.size() < limit && std::getline(input, line);) {
+        if (line.starts_with("--- ")) {
+            inStack = line.starts_with("--- blueprint call stack");
+            current.reset();
+            continue;
+        }
+        if (!inStack) continue;
+        if (line.starts_with("#")) {
+            current.reset();
+            std::smatch m;
+            std::size_t index = 0;
+            if (line.size() <= 4096 && std::regex_search(line, m, frame) &&
+                number(m[1].str(), 10, index) && index < limit)
+                current = FrameInstruction{index, 0, 0, m[2].str() + "." + m[3].str(), {}};
+            continue;
+        }
+        if (!current || line.size() > 4096) continue;
+        std::smatch m;
+        if (!std::regex_search(line, m, instruction)) continue;
+        if (number(m[1].str(), 16, current->offset) &&
+            number(m[2].str(), 16, current->scriptSize) && current->offset < current->scriptSize &&
+            current->scriptSize <= 64 * 1024 * 1024) {
+            current->opcode = m[3].str();
+            result.push_back(std::move(*current));
+        }
+        current.reset();
+    }
     return result;
 }
 

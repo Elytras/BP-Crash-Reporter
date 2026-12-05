@@ -1064,6 +1064,20 @@ void TestPakCompatibility()
     const auto different = analyse("static-different.txt", differentReport.c_str());
     CHECK(has(different, "write_scan.related_writes     : 0"));
     CHECK(!has(different, "static_write[1].property      : VanityIcon"));
+    const std::string frameReport =
+        "--- blueprint call stack (1 frame) ---\n"
+        "#0  /Game/Mod/BP_Writes.BP_CustomCosmetics_C:ConfigureCosmetics\n"
+        "     offset : 0x0000 / 0x000C   EX_LetObj\n";
+    const auto frames = symbols::FrameInstructions(frameReport);
+    CHECK(frames.size() == 1 && frames[0].offset == 0 && frames[0].scriptSize == 12);
+    const auto mapped = analyse("static-mapped.txt", frameReport.c_str());
+    CHECK(has(mapped, "frame_map.candidate_copies : 1"));
+    CHECK(has(mapped, "frame_map[1].disk_offset   : 0"));
+    CHECK(has(mapped, "frame_map[1].verification  : matching_identity_size_opcode_not_loaded_copy_proof"));
+    auto wrong = frameReport;
+    wrong.replace(wrong.find("EX_LetObj"), 9, "EX_Jump");
+    const auto rejectedMapping = analyse("static-wrong-opcode.txt", wrong.c_str());
+    CHECK(has(rejectedMapping, "frame_map.candidate_copies : 0"));
     // Neither fatal nor Blueprint evidence: no compatibility/static section.
     const std::string plainCrash = analyse("plain.txt", "assert  : Assertion failed: x\n");
     CHECK(!has(plainCrash, "--- blueprint compatibility"));
