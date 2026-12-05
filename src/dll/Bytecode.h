@@ -149,11 +149,13 @@ namespace bpc::bytecode
             }
             break;
 
-        // FName operand. This assumes the 8-byte shipping FName; a case-preserving build stores
-        // 12 bytes and the name renders as <name?>, which is a cosmetic loss rather than a fault.
+        // FScriptName operand: {ComparisonIndex, DisplayIndex, Number}, 12 bytes in every 4.27 build.
         case 0x1B: case 0x45:
-            if (!plat::BadRead(code + 1, 8))
-                names::Decode(*reinterpret_cast<const ue::FName*>(code + 1), callee, sizeof(callee));
+            if (!plat::BadRead(code + 1, 12))
+            {
+                const auto* w = reinterpret_cast<const int32_t*>(code + 1);
+                names::Decode(ue::FName{ w[0], w[2] }, callee, sizeof(callee));
+            }
             break;
 
         case 0x20:   // EX_ObjectConst
