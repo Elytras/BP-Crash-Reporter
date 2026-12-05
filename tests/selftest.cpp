@@ -35,6 +35,7 @@ name pool is enough to catch that.
 #include "../src/loader/StaticSymbols.h"
 #include "../src/loader/FunctionPackage.h"
 #include "../src/loader/FunctionScript.h"
+#include "../src/loader/AnalysisCache.h"
 #include <nlohmann/json.hpp>
 
 using namespace bpc;
@@ -1144,8 +1145,90 @@ void TestStaticBytecode()
     CHECK(!bytecode::FunctionReader(span(payload), tables).ReadScript());
 }
 
+
+void TestAnalysisCache()
+{
+    namespace fs = std::filesystem;
+    const auto unique = std::chrono::steady_clock::now().time_since_epoch().count();
+    const auto temp = fs::temp_directory_path() / ("bpcrash-analysis-cache-test-" + std::to_string(unique));
+    struct Cleanup { fs::path path; ~Cleanup() { std::error_code ec; fs::remove_all(path, ec); } } cleanup{temp};
+    fs::create_directories(temp);
+    const auto pak = temp / "mods.pak";
+    const auto dir = temp / "cache";
+    { std::ofstream out(pak, std::ios::binary); out << "fixture bytes"; }
+    const std::string key = "fsd/content/test.uasset";
+    cache::Entry entry;
+    entry.headerBytes = entry.tables.headerSize = 100;
+    entry.tables.names = {"None", "BP_Test_C", "Texture"};
+    entry.tables.editorFiltered = true;
+    package::Export item;
+    item.objectName = {1, 0};
+    entry.tables.exports.push_back(item);
+    entry.scan.emplace();
+    entry.scan->functions = 1;
+    entry.scan->workBytes = 80;
+    entry.scan->writes.push_back({"/Game/Test.BP_Test_C.F", "/Game/Test.BP_Test_C", "Texture",
+                                 bytecode::Receiver::CurrentObject, 1, 2});
+    const auto encoded = cache::Encode(entry);
+    CHECK(!encoded.empty());
+    const auto decoded = cache::Decode(encoded);
+    CHECK(decoded && decoded->scan && decoded->scan->writes.size() == 1);
+    if (decoded && decoded->scan && !decoded->scan->writes.empty()) {
+        CHECK(decoded->tables.names == entry.tables.names);
+        CHECK(decoded->scan->writes[0].property == "Texture");
+        CHECK(decoded->scan->writes[0].memoryOffset == 2);
+    }
+    for (std::size_t n = 0; n < encoded.size(); ++n)
+        CHECK(!cache::Decode(std::span<const char>(encoded).first(n)));
+    {
+        cache::Archive cold(dir, pak);
+        CHECK(!cold.Find(key));
+        cold.Put(key, entry);
+        CHECK(cold.Save());
+    }
+    {
+        cache::Archive warm(dir, pak);
+        const auto hit = warm.Find(key);
+        CHECK(hit && hit->scan && hit->scan->functions == 1);
+        CHECK(!warm.Find("other.uasset"));
+        CHECK(!warm.Save());
+        entry.scan.reset();
+        warm.Put(key, entry);
+        CHECK(warm.Save()); // atomic replacement of an existing cache
+    }
+    {
+        cache::Archive warm(dir, pak);
+        const auto hit = warm.Find(key);
+        CHECK(hit && !hit->scan);
+    }
+    // Same-size replacement even when mtime is restored: sampled bytes differ.
+    const auto originalTime = fs::last_write_time(pak);
+    { std::ofstream out(pak, std::ios::binary | std::ios::trunc); out << "differentbyte"; }
+    fs::last_write_time(pak, originalTime);
+    {
+        cache::Archive stale(dir, pak);
+        CHECK(!stale.Find(key));
+        stale.Put(key, entry);
+        CHECK(stale.Save());
+    }
+    // Corruption of the persisted cache must cause a miss, not a crash.
+    for (const auto& file : fs::directory_iterator(dir)) {
+        if (!cache::CacheName(file.path())) continue;
+        std::fstream out(file.path(), std::ios::in | std::ios::out | std::ios::binary);
+        out.put('X');
+    }
+    {
+        cache::Archive broken(dir, pak);
+        CHECK(!broken.Find(key));
+        broken.Put(key, entry);
+        { std::ofstream out(pak, std::ios::binary | std::ios::app); out << "!"; }
+        CHECK(!broken.Save()); // archive changed during analysis
+    }
+}
+
 int main()
 {
+    TestAnalysisCache();
     TestStaticBytecode();
     TestBitfix();
     TestBlueprintRefs();
