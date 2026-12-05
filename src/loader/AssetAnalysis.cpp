@@ -8,7 +8,6 @@
 #include "FunctionScript.h"
 #include "../OpcodeNames.h"
 #include <optional>
-#include <iomanip>
 #include <tuple>
 #include <iterator>
 
@@ -447,16 +446,19 @@ std::vector<fs::path> OtherPaks(const fs::path& gameExe, const std::vector<fs::p
 
 // The mods of a mintfixed manifest that ship `package`, as "name (integration_order N)". Empty without one.
 std::vector<std::string> ModsShipping(const mintfixed::Context* context, const std::string& package,
-                                      const std::string& project) {
+                                      const std::string& project,
+                                      const mintfixed::PackageOwner* owner = nullptr) {
     std::vector<std::string> names;
     if (!context) return names;
-    for (const auto& mod : context->installedMods)
+    for (const auto& mod : context->installedMods) {
+        if (owner && !owner->PossibleSource(mod.integrationOrder)) continue;
         for (const auto& indexed : mod.archiveIndex.paks)
             if (std::any_of(indexed.packages.begin(), indexed.packages.end(),
                             [&](const auto& file) { return shared::PackageKey(file, project) == package; })) {
                 names.push_back(SafeText(mod.name) + " (integration_order " + std::to_string(mod.integrationOrder) + ")");
                 break;
             }
+    }
     return names;
 }
 
@@ -625,7 +627,8 @@ std::string AnalyzeStaticSymbols(const std::string& report, const fs::path& game
                           kMaxFrameBytes = 32 * 1024 * 1024;
     std::size_t framePaks = 0, frameUnreadable = 0, framePackages = 0,
                 frameFunctions = 0, frameDecoded = 0, frameFailures = 0, frameBytes = 0;
-    bool frameCapped = false;
+    bool frameCapped = false, frameTimedOut = false;
+    std::map<fs::path, PakStamp> frameStamps;
     std::set<std::string> frameKeys;
     for (const auto& frame : frameInstructions)
         frameKeys.insert(shared::PackageKey(frame.identity, project));
@@ -640,9 +643,12 @@ std::string AnalyzeStaticSymbols(const std::string& report, const fs::path& game
         std::error_code ec;
         const bool isMerged = fs::equivalent(path, merged, ec) && !ec;
         std::vector<std::string> headers;
-        for (const auto& [file, entry] : reader.Files())
+        for (const auto& [file, entry] : reader.Files()) {
+            if (timeExpired()) { frameCapped = true; break; }
             if ((file.ends_with(".uasset") || file.ends_with(".umap")) &&
                 frameKeys.contains(shared::PackageKey(file, project))) headers.push_back(file);
+        }
+        if (timeExpired()) { frameCapped = true; break; }
         std::sort(headers.begin(), headers.end());
         std::vector<FrameMapping> localMappings;
         for (const auto& file : headers) {
@@ -659,6 +665,8 @@ std::string AnalyzeStaticSymbols(const std::string& report, const fs::path& game
             if (timeExpired()) { frameCapped = true; break; }
             if (!tables) { ++frameFailures; continue; }
             const auto functions = package::FindFunctions(*tables, ownPackage, deadline);
+            if (timeExpired()) { frameCapped = true; break; }
+            if (functions.empty()) continue;
             std::vector<char> sidecar;
             std::optional<std::span<const char>> split;
             const auto sidecarFile = file.substr(0, file.find_last_of('.')) + ".uexp";
@@ -702,9 +710,11 @@ std::string AnalyzeStaticSymbols(const std::string& report, const fs::path& game
             }
         }
         if (ReadPakStamp(path) != before) { ++frameUnreadable; continue; }
+        if (!localMappings.empty()) frameStamps.emplace(path, *before);
         for (auto& mapping : localMappings) frameMappings.push_back(std::move(mapping));
     }
-    mappedCopies = frameMappings.size();
+    frameTimedOut = !frameKeys.empty() && timeExpired();
+    if (frameTimedOut) frameCapped = true;
 
     for (const auto& path : paks) {
         if (timeExpired() || paksRead >= kMaxPaks || capped) { capped = true; break; }
@@ -723,8 +733,11 @@ std::string AnalyzeStaticSymbols(const std::string& report, const fs::path& game
         const auto nameOnlyPackagesStart = nameOnlyPackages;
         const auto writeCountStart = writeCount;
         std::vector<std::string> headers;
-        for (const auto& [file, entry] : reader.Files())
+        for (const auto& [file, entry] : reader.Files()) {
+            if (timeExpired()) { capped = true; break; }
             if (file.ends_with(".uasset") || file.ends_with(".umap")) headers.push_back(file);
+        }
+        if (timeExpired()) { capped = true; break; }
         std::sort(headers.begin(), headers.end());
         for (const auto& file : headers) {
             if (timeExpired() || attempted >= kMaxPackages || bytes >= kMaxHeaderBytes) { capped = true; break; }
@@ -756,6 +769,7 @@ std::string AnalyzeStaticSymbols(const std::string& report, const fs::path& game
                 else hits.push_back({path, key, isMerged, std::move(matches)});
             }
             const auto functions = package::FindFunctions(*tables, ownPackage, deadline);
+            if (timeExpired()) { writeCapped = true; break; }
             if (functions.empty()) continue;
             if (writeCapped || writePackages >= kMaxWritePackages ||
                 functionAttempts >= kMaxFunctions) {
@@ -836,6 +850,16 @@ std::string AnalyzeStaticSymbols(const std::string& report, const fs::path& game
             for (const auto& write : archiveWrites) retainWrite(writes, write);
         }
     }
+    // A PAK can change between the independent frame and resource passes.
+    // Recheck the small set of archives that produced frame mappings.
+    std::set<fs::path> discardedFramePaks;
+    for (const auto& [path, stamp] : frameStamps)
+        if (ReadPakStamp(path) != std::optional<PakStamp>(stamp)) discardedFramePaks.insert(path);
+    const auto discardedMappings = std::erase_if(frameMappings, [&](const auto& mapping) {
+        return discardedFramePaks.contains(mapping.pak);
+    });
+    mappedCopies = frameMappings.size();
+
     for (auto& hit : hits)
         for (const auto& match : hit.matches)
             hit.score += symbols::Weight(sought[match.symbol].relevance, inspected, frequencies[match.symbol]) *
@@ -851,7 +875,9 @@ std::string AnalyzeStaticSymbols(const std::string& report, const fs::path& game
     // not necessarily the file that contains the matched resource.
     using ModEvidence = std::map<std::uint64_t, std::map<std::string, std::string>>;
     ModEvidence exportsByMod, importsByMod;
+    bool modEvidenceCapped = false;
     for (const auto& hit : hits) {
+        if (timeExpired()) { modEvidenceCapped = true; break; }
         const auto* owner = packageOwner(hit.package, hit.merged);
         if (!owner) continue;
         const auto add = [&](ModEvidence& group) {
@@ -860,11 +886,14 @@ std::string AnalyzeStaticSymbols(const std::string& report, const fs::path& game
                 return;
             }
             for (const auto& [path, file] : owner->files) {
+                if (timeExpired()) { modEvidenceCapped = true; return; }
                 if (file.effectiveModOrder)
-                    group[*file.effectiveModOrder].emplace(hit.package, owner->status + "_file_provider");
-                for (const auto& [order, state] : file.candidates)
+                    group[*file.effectiveModOrder].insert_or_assign(hit.package, owner->status + "_file_provider");
+                for (const auto& [order, state] : file.candidates) {
+                    if (timeExpired()) { modEvidenceCapped = true; return; }
                     if (state == "generated_input" || state == "ambiguous")
                         group[order].emplace(hit.package, owner->status + "_possible_contributor");
+                }
             }
         };
         bool definition = false, import = false;
@@ -907,6 +936,7 @@ std::string AnalyzeStaticSymbols(const std::string& report, const fs::path& game
     std::set<std::uint64_t> evidenceMods;
     for (const auto& [order, packages] : exportsByMod) evidenceMods.insert(order);
     for (const auto& [order, packages] : importsByMod) evidenceMods.insert(order);
+    out << "static_mod_evidence.coverage : " << (modEvidenceCapped ? "capped_time" : "collected_package_evidence") << "\n";
     out << "static_mod_evidence.total : " << evidenceMods.size() << "\n";
     out << "static_mod_evidence.method : qualified_frame_identities_by_kind_not_ranked\n";
     const auto listEvidence = [&](const std::string& kind, const ModEvidence& group) {
@@ -949,14 +979,21 @@ std::string AnalyzeStaticSymbols(const std::string& report, const fs::path& game
     out << "generated_packages.total  : " << generatedHits << "\n";
     std::map<std::string, std::vector<std::string>> possibleSources;
     if (context) {
-        for (const auto& hit : hits)
-            if (hit.merged)
-                possibleSources.try_emplace(hit.package);
+        // Only look up source-index names for packages that will be displayed.
+        std::size_t planned = 0, plannedGenerated = 0;
+        for (const auto& hit : hits) {
+            const bool isGenerated = generated(hit.package, hit.merged);
+            auto& count = isGenerated ? plannedGenerated : planned;
+            if (count >= (isGenerated ? kMaxGeneratedListed : kMaxPackagesListed)) continue;
+            ++count;
+            if (hit.merged) possibleSources.try_emplace(hit.package);
+        }
         if (!possibleSources.empty()) {
             for (const auto& mod : context->installedMods) {
                 if (timeExpired()) break;
                 std::set<std::string> seen;
-                for (const auto& indexed : mod.archiveIndex.paks)
+                for (const auto& indexed : mod.archiveIndex.paks) {
+                    if (timeExpired()) break;
                     for (const auto& file : indexed.packages) {
                         if (timeExpired()) break;
                         auto key = shared::PackageKey(file, project);
@@ -967,7 +1004,9 @@ std::string AnalyzeStaticSymbols(const std::string& report, const fs::path& game
                             it->second.push_back(SafeText(mod.name) + " (integration_order " +
                                 std::to_string(mod.integrationOrder) + ")");
                     }
+                }
             }
+            out << "possible_source.coverage : " << (timeExpired() ? "capped_time" : "source_index_matches") << "\n";
         }
     }
     std::size_t listed = 0, listedGenerated = 0;
@@ -1022,14 +1061,15 @@ std::string AnalyzeStaticSymbols(const std::string& report, const fs::path& game
         "potential_static_relationships") << "\n";
     out << "frame_map.scope           : inspected_mod_pak_copies_only\n";
     out << "frame_map.coverage        : " << (frameInstructions.empty() ? "no_frame_offsets" :
-        frameCapped && timeExpired() ? "capped_time" :
-        frameCapped ? "capped" : frameUnreadable || frameFailures ? "partial" : "inspected_mod_pak_copies") << "\n";
+        frameTimedOut ? "capped_time" :
+        frameCapped ? "capped" : frameUnreadable || frameFailures || discardedMappings ? "partial" : "inspected_mod_pak_copies") << "\n";
     out << "frame_map.paks_attempted  : " << framePaks << " of " << paks.size() << "\n";
     out << "frame_map.paks_unreadable : " << frameUnreadable << "\n";
     out << "frame_map.packages_attempted : " << framePackages << "\n";
     out << "frame_map.functions_attempted : " << frameFunctions << "\n";
     out << "frame_map.functions_decoded : " << frameDecoded << "\n";
     out << "frame_map.decode_failures : " << frameFailures << "\n";
+    out << "frame_map.discarded_copies : " << discardedMappings << "\n";
     out << "frame_map.frames_with_offsets : " << frameInstructions.size() << "\n";
     out << "frame_map.candidate_copies : " << mappedCopies << "\n";
     out << "frame_map.total           : " << frameMappings.size() << "\n";
@@ -1149,16 +1189,18 @@ std::string AnalyzePaks(const std::string& report, const fs::path& gameExe, cons
         // The optional manifest describes only mods_P.pak. Never attach its
         // source names to vanilla or a different physical mod archive.
         if (!fs::equivalent(physicalPak, merged, ec) || ec) return;
-        if (const auto* owner = ownership.Find(package)) {
+        const auto* owner = ownership.Find(package);
+        if (owner) {
             out << prefix << "ownership   : " << owner->status << "\n";
             if (owner->effectiveModOrder)
                 out << prefix << "mod[1]       : " << SafeText(ownership.sourceMods.at(*owner->effectiveModOrder).name) << "\n";
             else FileProviderLines(out, prefix, *owner, ownership);
-            return;
         }
-        std::size_t index = 0;
-        for (const auto& name : ModsShipping(context, package, project))
-            out << prefix << "possible_source[" << ++index << "] : " << name << "\n";
+        const auto names = ModsShipping(context, package, project, owner);
+        out << prefix << "possible_source.total : " << names.size() << "\n";
+        for (std::size_t i = 0; i < names.size() && i < kMaxListed; ++i)
+            out << prefix << "possible_source[" << i + 1 << "] : " << names[i] << "\n";
+        out << prefix << "possible_source.omitted : " << (names.size() > kMaxListed ? names.size() - kMaxListed : 0) << "\n";
     };
 
     if (missingFunction) {
