@@ -543,3 +543,9 @@ preparatory interfaces for a future bytecode decoder, not a bytecode parser.
 They do not yet extract the UStruct script stream or report property writes.
 The PAK adapter resolves the header and export sidecar within the same physical
 archive; absent or unreadable payloads do not borrow bytes from other mods.
+
+The experimental bytecode module now ports AssetGen's UE4.27 walker with
+bounded operand reads, separate disk/runtime offsets and conservative direct
+assignment evidence. The cooked tagged-function envelope reader rejects
+unsupported layouts. These decoder APIs are not yet wired into crash ranking;
+real cooked DRG fixtures and full integration tests are still required.
