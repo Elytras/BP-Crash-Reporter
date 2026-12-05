@@ -336,6 +336,7 @@ PackageOwner ParsePackageOwner(const Json& entry, const LoadedOwnership& loaded,
     std::optional<std::uint64_t> modOrder;
     std::size_t headers = 0;
     bool ambiguous = false;
+    PackageOwner owner;
     for (const auto& file : files.items()) {
         if (!CanonicalPath(file.key()) || CookedStem(file.key()) != package)
             throw std::runtime_error("file does not belong to ownership package");
@@ -358,6 +359,7 @@ PackageOwner ParsePackageOwner(const Json& entry, const LoadedOwnership& loaded,
         }
         const auto& candidates = ContainerField(file.value(), "candidates", false);
         if (candidates.size() > kMaxMods) throw std::runtime_error("too many file candidates");
+        FileOwner record{kind, winner, {}};
         bool sawWinner = false;
         for (const auto& candidate : candidates.items()) {
             const auto order = CandidateOrder(candidate.key());
@@ -370,10 +372,11 @@ PackageOwner ParsePackageOwner(const Json& entry, const LoadedOwnership& loaded,
             } else if (state != "overwritten" && state != "rejected" &&
                        state != "generated_input" && state != "ambiguous")
                 throw std::runtime_error("unknown candidate status");
+            record.candidates.emplace(order, state);
         }
         if (winner && !sawWinner) throw std::runtime_error("missing winning candidate");
+        owner.files.emplace(file.key(), std::move(record));
     }
-    PackageOwner owner;
     if (providers.empty()) owner.status = "not_installed";
     else if (ambiguous) owner.status = "unknown";
     else if (providers.size() > 1) owner.status = "mixed";
