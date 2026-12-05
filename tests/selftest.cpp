@@ -970,10 +970,13 @@ void TestPakCompatibility()
         Put<std::int32_t>(script, 7); // property name (symbol name-map slot)
         Put<std::int32_t>(script, 0);
         Put<std::int32_t>(script, -2); // BP_GameData_C
-        script.push_back(0x2a); script.push_back(0x53);
+        script.push_back(0x2a);
+        const auto repeated = script;
+        script += repeated; // same destination in the same function, different offset
+        script.push_back(0x53);
         std::string payload;
         for (int i = 0; i < 6; ++i) Put<std::int32_t>(payload, 0);
-        Put<std::int32_t>(payload, 12);
+        Put<std::int32_t>(payload, 23);
         Put<std::int32_t>(payload, static_cast<std::int32_t>(script.size()));
         payload += script;
         for (int i = 0; i < 3; ++i) Put<std::int32_t>(payload, 0);
@@ -1001,6 +1004,8 @@ void TestPakCompatibility()
         return symbol.name == "GetVanityCategoryIcon" && symbol.relevance == 3;
     }));
     CHECK(symbols::Weight(1, 100, 1) > symbols::Weight(1, 100, 90));
+    CHECK(symbols::FrameRelevance(1) > symbols::FrameRelevance(3));
+    CHECK(symbols::FrameRelevance(3) > symbols::FrameRelevance(8));
     if (tables) {
         const auto matched = [&](const char* owner) {
             const auto query = symbols::FromReport(std::string("--- blueprint call stack (1 frame) ---\n#0  ") +
@@ -1026,7 +1031,11 @@ void TestPakCompatibility()
     CHECK(has(staticReport, "evidence: name_map"));
     CHECK(!has(staticReport, "name    : GetVanityCategoryIconExtra"));
     CHECK(has(staticReport, "verification.causation    : not_established"));
-    CHECK(has(staticReport, "write_scan.related_writes     : 1"));
+    CHECK(has(staticReport, "write_scan.related_writes     : 2"));
+    CHECK(has(staticReport, "write_scan.listed_groups  : 1"));
+    CHECK(has(staticReport, "write_scan.represented_assignments : 2"));
+    CHECK(has(staticReport, "occurrences=2"));
+    CHECK(has(staticReport, "static_mod_rank.total      : 0"));
     CHECK(has(staticReport, "static_write[1].property_owner: /Game/Data/BP_GameData.BP_GameData_C"));
     CHECK(has(staticReport, "static_write[1].property      : VanityIcon"));
     CHECK(has(staticReport, "static_write[1].memory_offset : 0"));
@@ -1067,12 +1076,13 @@ void TestPakCompatibility()
     const std::string frameReport =
         "--- blueprint call stack (1 frame) ---\n"
         "#0  /Game/Mod/BP_Writes.BP_CustomCosmetics_C:ConfigureCosmetics\n"
-        "     offset : 0x0000 / 0x000C   EX_LetObj\n";
+        "     offset : 0x0000 / 0x0017   EX_LetObj\n";
     const auto frames = symbols::FrameInstructions(frameReport);
-    CHECK(frames.size() == 1 && frames[0].offset == 0 && frames[0].scriptSize == 12);
+    CHECK(frames.size() == 1 && frames[0].offset == 0 && frames[0].scriptSize == 23);
     const auto mapped = analyse("static-mapped.txt", frameReport.c_str());
     CHECK(has(mapped, "frame_map.candidate_copies : 1"));
     CHECK(has(mapped, "frame_map[1].disk_offset   : 0"));
+    CHECK(has(mapped, "frame_map[1].ownership : physical_pak_only"));
     CHECK(has(mapped, "frame_map[1].verification  : matching_identity_size_opcode_not_loaded_copy_proof"));
     auto wrong = frameReport;
     wrong.replace(wrong.find("EX_LetObj"), 9, "EX_Jump");
