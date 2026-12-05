@@ -38,7 +38,8 @@ inline int FrameRelevance(std::size_t depth) {
     return depth <= 2 ? 3 : depth <= 4 ? 2 : 1;
 }
 
-inline std::vector<Symbol> FromReport(const std::string& report) {
+inline std::vector<Symbol> FromReport(const std::string& report,
+                                      shared::Deadline deadline = shared::NoDeadline) {
     constexpr std::size_t kMaxSymbols = 24, kMaxLines = 150000;
     std::vector<Symbol> result;
     std::map<std::string, std::size_t> seen;
@@ -84,6 +85,7 @@ inline std::vector<Symbol> FromReport(const std::string& report) {
     std::size_t depth = 0, lines = 0;
     std::istringstream input(report);
     for (std::string line; lines++ < kMaxLines && std::getline(input, line);) {
+        if ((lines & 255) == 0 && shared::Expired(deadline)) break;
         if (line.starts_with("--- ")) {
             inStack = line.starts_with("--- blueprint call stack");
             inPending = line.starts_with("--- pending call");
@@ -127,7 +129,8 @@ struct FrameInstruction {
     std::string identity, opcode;
 };
 
-inline std::vector<FrameInstruction> FrameInstructions(const std::string& report) {
+inline std::vector<FrameInstruction> FrameInstructions(const std::string& report,
+                                                       shared::Deadline deadline = shared::NoDeadline) {
     constexpr std::size_t limit = 16;
     std::vector<FrameInstruction> result;
     std::optional<FrameInstruction> current;
@@ -139,7 +142,8 @@ inline std::vector<FrameInstruction> FrameInstructions(const std::string& report
     };
     bool inStack = false;
     std::istringstream input(report);
-    for (std::string line; result.size() < limit && std::getline(input, line);) {
+    for (std::string line; result.size() < limit && !shared::Expired(deadline) &&
+                           std::getline(input, line);) {
         if (line.starts_with("--- ")) {
             inStack = line.starts_with("--- blueprint call stack");
             current.reset();
@@ -200,7 +204,8 @@ public:
     }
 
     std::vector<Match> MatchTables(const package::Tables& tables,
-                                   const std::string& ownPackage) const {
+                                   const std::string& ownPackage,
+                                   shared::Deadline deadline = shared::NoDeadline) const {
         std::map<std::size_t, Match> best;
         const auto add = [&](const std::string& name, Kind kind, std::string identity, std::string type) {
             const auto wanted = names_.find(Folded(name));
@@ -229,9 +234,13 @@ public:
                 it->second.type = "ambiguous";
             }
         };
-        for (const auto& name : tables.names)
+        std::size_t namesRead = 0;
+        for (const auto& name : tables.names) {
+            if ((namesRead++ & 255) == 0 && shared::Expired(deadline)) return {};
             add(name, Kind::NameMap, {}, {});
+        }
         for (std::size_t i = 0; i < tables.imports.size(); ++i) {
+            if ((i & 255) == 0 && shared::Expired(deadline)) return {};
             const auto& item = tables.imports[i];
             const auto name = tables.Text(item.objectName);
             if (!names_.contains(Folded(name))) continue;
@@ -240,6 +249,7 @@ public:
                 add(name, Kind::Import, identity, tables.Text(item.className));
         }
         for (std::size_t i = 0; i < tables.exports.size(); ++i) {
+            if ((i & 255) == 0 && shared::Expired(deadline)) return {};
             const auto& item = tables.exports[i];
             const auto name = tables.Text(item.objectName);
             if (!names_.contains(Folded(name))) continue;

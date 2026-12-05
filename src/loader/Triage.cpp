@@ -305,7 +305,8 @@ namespace bpc::triage
         return out;
     }
 
-    bool AppendTo(const fs::path& report, const fs::path& gameExe, const std::vector<fs::path>& extraPaks)
+    bool AppendTo(const fs::path& report, const fs::path& gameExe, const std::vector<fs::path>& extraPaks,
+                  bool staticAnalysis, std::chrono::milliseconds staticBudget)
     {
         static constexpr std::string_view kLoadMarker =
             "--- load triage (written by bpcrash.exe after the game exited) ---";
@@ -325,8 +326,9 @@ namespace bpc::triage
             out.flush();
             if (!out) return false;
         }
-        (void)bpc::analysis::AppendTo(report, gameExe, extraPaks);
+        // Flush the existing bitfix section before optional static analysis.
         (void)bpc::bitfix::AppendTo(report, gameExe);
+        (void)bpc::analysis::AppendTo(report, gameExe, extraPaks, staticAnalysis, staticBudget);
         return true;
     }
 
@@ -336,11 +338,11 @@ namespace bpc::triage
     since the engine's own crash path can fault again after it; failing that, the last one.
     */
     fs::path AppendToReport(unsigned long pid, const fs::path& dir, const fs::path& gameExe,
-                            const std::vector<fs::path>& extraPaks)
+                            const std::vector<fs::path>& extraPaks, bool staticAnalysis)
     {
         std::error_code ec;
         const auto pick = reports::Select(dir, std::to_string(pid), std::nullopt, ec);
-        if (!pick.empty()) AppendTo(pick, gameExe, extraPaks);
+        if (!pick.empty()) AppendTo(pick, gameExe, extraPaks, staticAnalysis);
         return pick;
     }
 }

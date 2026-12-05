@@ -518,6 +518,14 @@ MIT, see [LICENSE](LICENSE).
 
 ### Experimental static Blueprint symbol evidence
 
+Opt in with `static_analysis = 1` in the `bpcrash.cfg` beside the loader.
+It is off by default, including manual `--triage`. The loader writes and
+flushes the original load-triage, Mintfixed, compatibility and bitfix
+sections before the experimental pass. The static pass has a cooperative
+five-second wall-clock budget; it checks between work units and within
+long decoding loops, and reports `capped_time` on expiration. A blocking
+OS file operation cannot be interrupted by this deadline.
+
 After exit, the loader matches active Blueprint frames, typed local object
 references and clearly labelled invalid return-value locals against decoded
 UE4.27 package name maps, imports and exports. It follows bounded resource
