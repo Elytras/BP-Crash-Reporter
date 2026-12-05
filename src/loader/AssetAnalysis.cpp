@@ -134,7 +134,8 @@ struct ModHit {
 // This is an evidence-based source-archive match, NOT a determination of what
 // ultimately loaded in memory or what made the engine crash.
 std::string AnalyzeMintfixed(const mintfixed::LoadedContext& loaded,
-                             const std::string& report, const fs::path& gameExe) {
+                             const std::string& report, const fs::path& gameExe,
+                             const mintfixed::LoadedOwnership& ownership) {
     std::ostringstream out;
     out << "\n" << kMintfixedMarker << "\n";
     if (!loaded.valid) {
@@ -144,6 +145,15 @@ std::string AnalyzeMintfixed(const mintfixed::LoadedContext& loaded,
         return out.str();
     }
     const auto& context = loaded.context;
+    if (ownership.present) {
+        out << "ownership.status          : " << (ownership.valid ? "verified_current_installation" :
+            ownership.stale ? "stale" : "invalid") << "\n";
+        if (!ownership.valid) out << "ownership.error           : " << SafeText(ownership.error) << "\n";
+    }
+    const auto eligible = [&](const std::string& package, std::uint64_t order) {
+        const auto* owner = ownership.Find(package);
+        return !owner || (owner->effectiveModOrder && *owner->effectiveModOrder == order);
+    };
     const auto project = ProjectName(gameExe);
     if (project.empty()) {
         out << "status                  : invalid_game_executable_layout\n";
@@ -185,8 +195,9 @@ std::string AnalyzeMintfixed(const mintfixed::LoadedContext& loaded,
             std::set<std::string> matches;
             for (const auto& file : pak.packages) {
                 const auto key = shared::PackageKey(file, project);
-                if (candidates.contains(key)) matches.insert(key);
-                if (missingFunction && !failure.callerPackage.empty() && key == failure.callerPackage) {
+                if (candidates.contains(key) && eligible(key, mod.integrationOrder)) matches.insert(key);
+                if (missingFunction && !failure.callerPackage.empty() && key == failure.callerPackage &&
+                    eligible(key, mod.integrationOrder)) {
                     auto& evidence = blueprintHits[mod.integrationOrder];
                     evidence.mod = &mod;
                     evidence.ownsCallerPackage = true;
@@ -199,7 +210,8 @@ std::string AnalyzeMintfixed(const mintfixed::LoadedContext& loaded,
                     auto& evidence = blueprintHits[mod.integrationOrder];
                     evidence.mod = &mod;
                     for (const auto& classPackage : classes)
-                        evidence.classPackages[classPackage].insert(pak.member);
+                        if (eligible(classPackage, mod.integrationOrder))
+                            evidence.classPackages[classPackage].insert(pak.member);
                 }
             }
         }
@@ -263,6 +275,8 @@ std::string AnalyzeMintfixed(const mintfixed::LoadedContext& loaded,
         const auto prefix = "asset[" + std::to_string(++assetIndex) + "].";
         out << prefix << "object           : " << SafeText(candidate.display, 512) << "\n";
         out << prefix << "package          : " << SafeText(key, 512) << "\n";
+        if (const auto* owner = ownership.Find(key))
+            out << prefix << "ownership        : " << owner->status << "\n";
         const auto it = found.find(key);
         const std::size_t count = it == found.end() ? 0 : it->second.size();
         out << prefix << "source_pak_hits  : " << count << "\n";
@@ -573,7 +587,10 @@ bool AppendTo(const fs::path& report, const fs::path& gameExe,
         // Older installations without mintfixed retain their original analysis unchanged.
         const auto loaded = mintfixed::Load(gameExe);
         if (loaded.present) {
-            try { sections += AnalyzeMintfixed(loaded, body, gameExe); }
+            try {
+                const auto ownership = mintfixed::LoadOwnership(gameExe, loaded.valid ? &loaded.context : nullptr);
+                sections += AnalyzeMintfixed(loaded, body, gameExe, ownership);
+            }
             catch (const std::exception& e) {
                 sections += "\n--- mintfixed mod attribution (bpcrash.exe) ---\nstatus       : analysis_failed\nerror.message: ";
                 sections += SafeText(e.what());
