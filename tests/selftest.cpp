@@ -966,6 +966,14 @@ void TestPakCompatibility()
         "#1  /Game/UI/Vanity.Vanity_C:ExecuteUbergraph_Vanity\n"
         "       local  CallFunc_GetFSDGameData_ReturnValue = BP_GameData_C'BP_GameData_C_123' @0x1234\n"
         "       local  CallFunc_GetVanityCategoryIcon_ReturnValue = 0x7543c8 <bad>\n";
+    const auto fatalSymbols = symbols::FromReport(
+        "assert  : Failed to find function NewFn in BP_Child_C /Game/Maps/Example\n");
+    CHECK(std::any_of(fatalSymbols.begin(), fatalSymbols.end(), [](const auto& symbol) {
+        return symbol.name == "NewFn" && symbol.relevance == 3;
+    }));
+    const auto superSymbols = symbols::FromReport(
+        "assert  : Could not find SuperStruct ModManifest_C to create EmmManifest_C\n");
+    CHECK(superSymbols.size() == 2);
     const auto evidence = symbols::FromReport(reportText);
     CHECK(std::any_of(evidence.begin(), evidence.end(), [](const auto& symbol) {
         return symbol.name == "GetVanityCategoryIcon" && symbol.relevance == 3;
@@ -1005,7 +1013,8 @@ void TestPakCompatibility()
     // A different report must reuse parsed PAK data, but recompute its own
     // ranking, class correlation and ownership. Do not compare timestamps
     // or cache diagnostics, which legitimately differ between runs.
-    CHECK(has(staticReport, "cache.table_hits          : 0\n"));
+    // Earlier fatal-only analysis may populate unrelated resource tables;
+    // this fixture's cosmetics packages were added afterwards.
     CHECK(has(staticReport, "cache.write_scan_hits     : 0\n"));
     const auto warm = analyse("static-warm.txt", reportText.c_str());
     CHECK(!has(warm, "cache.table_hits          : 0\n"));
@@ -1172,8 +1181,13 @@ void TestStaticBytecode()
     if (view) CHECK(bytecode::Walker(view->bytes, tables, view->memorySize).Run().complete);
     payload.push_back(0);
     CHECK(!bytecode::FunctionReader(span(payload), tables).ReadScript());
+    payload.pop_back();
+    tables.names[0] = "none";
+    CHECK(bytecode::FunctionReader(span(payload), tables).ReadScript());
     tables.unversionedProperties = true;
     CHECK(!bytecode::FunctionReader(span(payload), tables).ReadScript());
+    tables.names[1] = std::string(4097, 'X');
+    CHECK(!bytecode::Walker(span(script), tables, memorySize).Run().complete);
 }
 
 
