@@ -780,7 +780,7 @@ void TestPakCompatibility()
     // Real-shaped UE4.27 resource maps; the old name-only compatibility
     // fixtures above intentionally do not constitute valid package summaries.
     const auto cooked = [](bool importFunction, const std::string& symbol, bool badOuter = false,
-                           bool functionExport = false) {
+                           bool functionExport = false, std::int64_t payloadSize = 3) {
         std::vector<std::string> map{
             "None", "/Script/CoreUObject", "Package", "/Game/Data/BP_GameData",
             "BlueprintGeneratedClass", "BP_GameData_C", "Function", symbol, "BP_CustomCosmetics_C"
@@ -828,7 +828,7 @@ void TestPakCompatibility()
         body.append(60, '\0');
         if (functionExport) {
             i32(-baseImports - 2); i32(0); i32(0); i32(1); fn(10); i32(0);
-            Put<std::int64_t>(body, 3);
+            Put<std::int64_t>(body, payloadSize);
             // After this int64 offset, 60 bytes remain in the export map.
             Put<std::int64_t>(body, static_cast<std::int64_t>(body.size() + 8 + 60 + 2));
             body.append(60, '\0');
@@ -937,6 +937,28 @@ void TestPakCompatibility()
         { "BP_Common.uasset", cooked(false, "UnrelatedName") },
         { "BP_Substring.uasset", cooked(false, "GetVanityCategoryIconExtra") },
         { "BP_OnlyName.uasset", cooked(false, "GetVanityCategoryIcon") } });
+    // A real-shaped tagged function export with a direct assignment to a
+    // property declared on the imported BP_GameData_C. Its LHS uses an
+    // instance field path, not a local name or an import-only guess.
+    {
+        std::string script;
+        script.push_back(0x5f); script.push_back(0x01);
+        Put<std::int32_t>(script, 1);
+        Put<std::int32_t>(script, 7); // property name (symbol name-map slot)
+        Put<std::int32_t>(script, 0);
+        Put<std::int32_t>(script, -2); // BP_GameData_C
+        script.push_back(0x2a); script.push_back(0x53);
+        std::string payload;
+        for (int i = 0; i < 6; ++i) Put<std::int32_t>(payload, 0);
+        Put<std::int32_t>(payload, 12);
+        Put<std::int32_t>(payload, static_cast<std::int32_t>(script.size()));
+        payload += script;
+        for (int i = 0; i < 3; ++i) Put<std::int32_t>(payload, 0);
+        const auto header = cooked(true, "VanityIcon", false, true,
+                                  static_cast<std::int64_t>(payload.size()));
+        WritePak(paks / "Writes_P.pak", "FSD/Content/Mod/", {
+            {"BP_Writes.uasset", header}, {"BP_Writes.uexp", "xx" + payload}});
+    }
     const std::string reportText =
         "--- blueprint call stack (2 frames, innermost first) ---\n"
         "#0  /Game/UI/Slot.Slot_C:SetTypeIcon\n"
@@ -973,6 +995,10 @@ void TestPakCompatibility()
     CHECK(has(staticReport, "evidence: name_map"));
     CHECK(!has(staticReport, "name    : GetVanityCategoryIconExtra"));
     CHECK(has(staticReport, "verification.causation    : not_established"));
+    CHECK(has(staticReport, "write_scan.related_writes     : 1"));
+    CHECK(has(staticReport, "static_write[1].property_owner: /Game/Data/BP_GameData.BP_GameData_C"));
+    CHECK(has(staticReport, "static_write[1].property      : VanityIcon"));
+    CHECK(has(staticReport, "static_write[1].memory_offset : 0"));
     CHECK(staticReport.find("--- static Blueprint symbol evidence") ==
           staticReport.rfind("--- static Blueprint symbol evidence"));
     // Neither fatal nor Blueprint evidence: no compatibility/static section.

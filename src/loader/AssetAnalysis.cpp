@@ -5,6 +5,7 @@
 #include "PakContent.h"
 #include "AnalysisCommon.h"
 #include "StaticSymbols.h"
+#include "FunctionScript.h"
 #include <iomanip>
 
 #include <algorithm>
@@ -442,6 +443,36 @@ std::string AnalyzeStaticSymbols(const std::string& report, const fs::path& game
     std::vector<std::size_t> frequencies(sought.size());
     std::size_t paksRead = 0, attempted = 0, inspected = 0, skipped = 0, bytes = 0;
     bool capped = false;
+    // A second, independently bounded phase within the existing header
+    // scan. Only candidates with a crash-related name/resource hit are
+    // opened for bytecode inspection. Unknown code is never resynchronized.
+    constexpr std::size_t kMaxWritePackages = 512, kMaxFunctions = 20000,
+                          kMaxWriteBytes = 128 * 1024 * 1024, kMaxWritesListed = 30;
+    struct RelatedWrite {
+        fs::path pak;
+        std::string package, function, owner, property, correlation;
+        bytecode::Receiver receiver;
+        std::size_t diskOffset, memoryOffset;
+        bool merged;
+    };
+    std::vector<RelatedWrite> writes;
+    std::size_t writePackages = 0, writePackagesSkipped = 0, functionAttempts = 0,
+                scriptsDecoded = 0, scriptsUnavailable = 0, writeBytes = 0, writeCount = 0;
+    bool writeCapped = false;
+    const auto ownerCorrelation = [&](const std::string& owner) -> std::string {
+        const auto qualified = symbols::Folded(owner);
+        const auto shortName = qualified.substr(qualified.find_last_of('.') + 1);
+        // Only Blueprint class-shaped symbols, not function locals or
+        // inferred property names, are correlated here. A class match
+        // does not establish that the specific corrupt value was written.
+        if (!shortName.ends_with("_c")) return {};
+        for (const auto& s : sought)
+            if (s.identities.contains(qualified)) return "qualified_class";
+        for (const auto& s : sought)
+            if (s.hasUnqualifiedEvidence && symbols::Folded(s.name) == shortName)
+                return "short_class_name_only";
+        return {};
+    };
     for (const auto& path : paks) {
         if (paksRead >= kMaxPaks || capped) { capped = true; break; }
         ++paksRead;
@@ -472,6 +503,71 @@ std::string AnalyzeStaticSymbols(const std::string& report, const fs::path& game
             if (matches.empty()) continue;
             for (const auto& match : matches) ++frequencies[match.symbol];
             hits.push_back({path, key, isMerged, std::move(matches)});
+            const auto functions = package::FindFunctions(*tables, ownPackage);
+            if (functions.empty()) continue;
+            if (writeCapped || writePackages >= kMaxWritePackages ||
+                functionAttempts >= kMaxFunctions) {
+                writeCapped = true; ++writePackagesSkipped; continue;
+            }
+            ++writePackages;
+            std::vector<char> sidecar;
+            std::optional<std::span<const char>> split;
+            const auto sidecarFile = file.substr(0, file.find_last_of('.')) + ".uexp";
+            if (reader.Files().contains(sidecarFile)) {
+                if (data.size() != tables->headerSize || writeBytes >= kMaxWriteBytes) {
+                    ++writePackagesSkipped;
+                    if (writeBytes >= kMaxWriteBytes) writeCapped = true;
+                    continue;
+                }
+                sidecar = reader.Read(sidecarFile);
+                if (sidecar.empty()) { ++writePackagesSkipped; continue; }
+                if (sidecar.size() > kMaxWriteBytes - writeBytes) {
+                    writeCapped = true; ++writePackagesSkipped; continue;
+                }
+                writeBytes += sidecar.size();
+                split = std::span<const char>(sidecar);
+            }
+            // Never mix the header with an export sidecar from another PAK.
+            // Decode each function independently; one malformed function
+            // must not suppress all other static or crash evidence.
+            for (const auto& function : functions) {
+                if (functionAttempts >= kMaxFunctions || writeBytes >= kMaxWriteBytes) {
+                    writeCapped = true; break;
+                }
+                ++functionAttempts;
+                const auto payload = package::FunctionPayload(*tables, function, data, split);
+                if (!payload) { ++scriptsUnavailable; continue; }
+                // Count processed payload bytes too (even for inline or
+                // repeated ranges). Bounds total decoding work, not just IO.
+                if (payload->size() > kMaxWriteBytes - writeBytes) {
+                    writeCapped = true; ++scriptsUnavailable; break;
+                }
+                writeBytes += payload->size();
+                const auto script = bytecode::FunctionReader(*payload, *tables).ReadScript();
+                if (!script) { ++scriptsUnavailable; continue; }
+                const auto decoded = bytecode::Walker(script->bytes, *tables, script->memorySize).Run();
+                if (!decoded.complete) { ++scriptsUnavailable; continue; }
+                ++scriptsDecoded;
+                for (const auto& write : decoded.writes) {
+                    if (write.destination.receiver == bytecode::Receiver::PersistentFrame) continue;
+                    const auto owner = tables->Identity(write.destination.field.owner, ownPackage);
+                    if (owner.empty()) continue;
+                    auto correlation = ownerCorrelation(owner);
+                    if (correlation.empty()) continue;
+                    ++writeCount;
+                    if (writes.size() >= kMaxWritesListed) continue;
+                    std::string property;
+                    const auto& segments = write.destination.field.segments;
+                    for (auto it = segments.rbegin(); it != segments.rend(); ++it) {
+                        if (!property.empty()) property += '.';
+                        property += *it;
+                        if (property.size() > 1024) break;
+                    }
+                    writes.push_back({path, key, function.identity, owner, std::move(property),
+                                      std::move(correlation), write.destination.receiver,
+                                      write.diskOffset, write.memoryOffset, isMerged});
+                }
+            }
         }
     }
     for (auto& hit : hits)
@@ -533,6 +629,43 @@ std::string AnalyzeStaticSymbols(const std::string& report, const fs::path& game
     if (hits.size() > kMaxListed) out << "ranked_packages.omitted   : " << hits.size() - kMaxListed << "\n";
     out << "verdict                   : " << (hits.empty() ? "no_name_matches_in_inspected_headers" :
         "potential_static_relationships") << "\n";
+    out << "write_scan.scope          : functions_in_symbol_matching_packages\n";
+    out << "write_scan.coverage       : " << (writeCapped || capped ? "capped" :
+        writePackagesSkipped || scriptsUnavailable || skipped || inspected != attempted ? "partial" : "inspected_candidates") << "\n";
+    out << "write_scan.packages_attempted : " << writePackages << "\n";
+    out << "write_scan.packages_skipped   : " << writePackagesSkipped << "\n";
+    out << "write_scan.functions_attempted: " << functionAttempts << "\n";
+    out << "write_scan.scripts_decoded    : " << scriptsDecoded << "\n";
+    out << "write_scan.scripts_unavailable: " << scriptsUnavailable << "\n";
+    out << "write_scan.related_writes     : " << writeCount << "\n";
+    for (std::size_t i = 0; i < writes.size(); ++i) {
+        const auto& write = writes[i];
+        const auto prefix = "static_write[" + std::to_string(i + 1) + "].";
+        out << prefix << "package       : " << SafeText(write.package, 512) << "\n";
+        out << prefix << "pak           : " << SafeText(PathUtf8(write.pak), 1024) << "\n";
+        out << prefix << "function      : " << SafeText(write.function, 512) << "\n";
+        out << prefix << "property_owner: " << SafeText(write.owner, 512) << "\n";
+        out << prefix << "property      : " << SafeText(write.property, 512) << "\n";
+        out << prefix << "correlation   : " << write.correlation << "\n";
+        out << prefix << "receiver      : " <<
+            (write.receiver == bytecode::Receiver::ExplicitContext ? "explicit_context_unknown_instance" :
+             write.receiver == bytecode::Receiver::DefaultObject ? "default_object" : "current_object") << "\n";
+        out << prefix << "disk_offset   : " << write.diskOffset << "\n";
+        out << prefix << "memory_offset : " << write.memoryOffset << "\n";
+        if (write.merged) {
+            if (const auto* owner = ownership.Find(write.package)) {
+                out << prefix << "ownership     : " << owner->status << "\n";
+                if (owner->effectiveModOrder)
+                    out << prefix << "mod           : " <<
+                        SafeText(ownership.sourceMods.at(*owner->effectiveModOrder).name) << "\n";
+            }
+        }
+    }
+    if (writeCount > writes.size()) out << "write_scan.omitted        : " << writeCount - writes.size() << "\n";
+    out << "write_scan.verdict        : " << (writeCount ? "potential_class_related_assignments" :
+        "no_related_direct_assignments_found_in_decoded_scripts") << "\n";
+    out << "          A decoded assignment is static evidence, not proof it executed or changed the crashing object.\n"
+           "          Matching a declaring class does not identify which property value caused the crash.\n";
     out << "verification.causation    : not_established\n";
     out << "          Name-map matches are weak; even resolved imports do not prove calls, property writes, execution or causation.\n"
            "          Unreadable/unsupported PAKs, limits, native setters and data-only mods can hide relationships.\n"
