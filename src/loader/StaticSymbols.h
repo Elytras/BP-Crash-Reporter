@@ -33,6 +33,11 @@ inline std::string Folded(std::string text) {
     return text;
 }
 
+// Stack order is innermost first. These are heuristic relevance tiers, not probabilities.
+inline int FrameRelevance(std::size_t depth) {
+    return depth <= 2 ? 3 : depth <= 4 ? 2 : 1;
+}
+
 inline std::vector<Symbol> FromReport(const std::string& report) {
     constexpr std::size_t kMaxSymbols = 24, kMaxLines = 150000;
     std::vector<Symbol> result;
@@ -66,7 +71,7 @@ inline std::vector<Symbol> FromReport(const std::string& report) {
     const auto addFrame = [&](const std::smatch& m, int relevance) {
         const auto owner = m[1].str();
         const auto function = m[2].str();
-        add(owner.substr(owner.find_last_of('.') + 1), 1, owner);
+        add(owner.substr(owner.find_last_of('.') + 1), relevance, owner);
         add(function, relevance, owner + "." + function);
     };
     bool inStack = false, inPending = false;
@@ -92,11 +97,11 @@ inline std::vector<Symbol> FromReport(const std::string& report) {
         if (!inStack && !inPending) continue;
         if (inStack && std::regex_search(line, m, frame)) {
             if (++depth <= 8) {
-                addFrame(m, depth <= 2 ? 2 : 1);
+                addFrame(m, FrameRelevance(depth));
             }
         } else if (inStack && depth > 0 && depth <= 8) {
-            if (std::regex_search(line, m, badReturn)) add(m[1].str(), 3);
-            if (std::regex_search(line, m, objectLocal)) add(m[1].str(), 1);
+            if (std::regex_search(line, m, badReturn)) add(m[1].str(), FrameRelevance(depth));
+            if (std::regex_search(line, m, objectLocal)) add(m[1].str(), FrameRelevance(depth));
         } else if (inPending && std::regex_search(line, m, pending)) {
             addFrame(m, 3);
         }
