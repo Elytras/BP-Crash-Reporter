@@ -15,7 +15,7 @@
 
 namespace bpc::cache {
 namespace fs = std::filesystem;
-constexpr std::uint32_t kVersion = 2; // bump whenever parser/evidence semantics change
+constexpr std::uint32_t kVersion = 3; // bump whenever parser/evidence semantics change
 constexpr std::size_t kMaxFile = 24 * 1024 * 1024, kMaxTotal = 128 * 1024 * 1024;
 constexpr std::size_t kMaxEntries = 20000, kMaxWrites = 4096;
 constexpr std::size_t kMaxHeader = 64 * 1024 * 1024, kMaxWork = 128 * 1024 * 1024;
