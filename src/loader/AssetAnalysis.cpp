@@ -6,6 +6,7 @@
 #include "AnalysisCommon.h"
 #include "StaticSymbols.h"
 #include "FunctionScript.h"
+#include "AnalysisCache.h"
 #include <iomanip>
 
 #include <algorithm>
@@ -459,6 +460,8 @@ std::string AnalyzeStaticSymbols(const std::string& report, const fs::path& game
     std::size_t writePackages = 0, writePackagesSkipped = 0, functionAttempts = 0,
                 scriptsDecoded = 0, scriptsUnavailable = 0, writeBytes = 0, writeCount = 0;
     bool writeCapped = false;
+    std::size_t tableHits = 0, tableMisses = 0, scanHits = 0, savedArchives = 0;
+    const auto cacheDirectory = gameExe.parent_path() / "bpcrash-analysis-cache";
     const auto ownerCorrelation = [&](const std::string& owner) -> std::string {
         const auto qualified = symbols::Folded(owner);
         const auto shortName = qualified.substr(qualified.find_last_of('.') + 1);
@@ -473,6 +476,16 @@ std::string AnalyzeStaticSymbols(const std::string& report, const fs::path& game
                 return "short_class_name_only";
         return {};
     };
+    const auto collect = [&](const cache::Assignment& assignment, const fs::path& path,
+                             const std::string& key, bool isMerged) {
+        auto correlation = ownerCorrelation(assignment.owner);
+        if (correlation.empty()) return;
+        ++writeCount;
+        if (writes.size() >= kMaxWritesListed) return;
+        writes.push_back({path, key, assignment.function, assignment.owner, assignment.property,
+                          std::move(correlation), assignment.receiver,
+                          assignment.diskOffset, assignment.memoryOffset, isMerged});
+    };
     for (const auto& path : paks) {
         if (paksRead >= kMaxPaks || capped) { capped = true; break; }
         ++paksRead;
@@ -480,6 +493,7 @@ std::string AnalyzeStaticSymbols(const std::string& report, const fs::path& game
         if (!reader.Ok()) { ++skipped; continue; }
         std::error_code ec;
         const bool isMerged = fs::equivalent(path, merged, ec) && !ec;
+        cache::Archive archive(cacheDirectory, path);
         std::vector<std::string> headers;
         for (const auto& [file, entry] : reader.Files())
             if (file.ends_with(".uasset") || file.ends_with(".umap")) headers.push_back(file);
@@ -487,11 +501,24 @@ std::string AnalyzeStaticSymbols(const std::string& report, const fs::path& game
         for (const auto& file : headers) {
             if (attempted >= kMaxPackages || bytes >= kMaxHeaderBytes) { capped = true; break; }
             ++attempted;
-            auto data = reader.Read(file);
-            if (data.size() > kMaxHeaderBytes - bytes) { capped = true; break; }
-            bytes += data.size();
-            const auto tables = package::Parse(data);
-            if (!tables) continue;
+            auto entry = archive.Find(file);
+            std::vector<char> data;
+            if (entry) {
+                ++tableHits;
+                if (entry->headerBytes > kMaxHeaderBytes - bytes) { capped = true; break; }
+            } else {
+                ++tableMisses;
+                data = reader.Read(file);
+                if (data.size() > kMaxHeaderBytes - bytes) { capped = true; break; }
+                auto parsed = package::Parse(data);
+                if (!parsed) { bytes += data.size(); continue; }
+                entry.emplace();
+                entry->headerBytes = data.size();
+                entry->tables = std::move(*parsed);
+                archive.Put(file, *entry);
+            }
+            bytes += entry->headerBytes;
+            const auto* tables = &entry->tables;
             const auto key = shared::PackageKey(file, project);
             if (key.empty()) continue;
             ++inspected;
@@ -510,6 +537,27 @@ std::string AnalyzeStaticSymbols(const std::string& report, const fs::path& game
                 writeCapped = true; ++writePackagesSkipped; continue;
             }
             ++writePackages;
+            // Charge the same logical work limits for a warm scan as a cold
+            // scan, so reuse cannot expand coverage or change rankings.
+            if (entry->scan && entry->scan->functions == functions.size() &&
+                entry->scan->functions <= kMaxFunctions - functionAttempts &&
+                entry->scan->workBytes < kMaxWriteBytes - writeBytes) {
+                ++scanHits;
+                functionAttempts += entry->scan->functions;
+                scriptsDecoded += entry->scan->functions;
+                writeBytes += entry->scan->workBytes;
+                for (const auto& assignment : entry->scan->writes) collect(assignment, path, key, isMerged);
+                continue;
+            }
+            const auto workStart = writeBytes;
+            const auto attemptsStart = functionAttempts;
+            const auto unavailableStart = scriptsUnavailable;
+            cache::WriteScan completed;
+            bool cacheable = true;
+            if (data.empty()) {
+                data = reader.Read(file);
+                if (data.size() != entry->headerBytes) { ++writePackagesSkipped; continue; }
+            }
             std::vector<char> sidecar;
             std::optional<std::span<const char>> split;
             const auto sidecarFile = file.substr(0, file.find_last_of('.')) + ".uexp";
@@ -550,12 +598,9 @@ std::string AnalyzeStaticSymbols(const std::string& report, const fs::path& game
                 ++scriptsDecoded;
                 for (const auto& write : decoded.writes) {
                     if (write.destination.receiver == bytecode::Receiver::PersistentFrame) continue;
+                    if (write.destination.receiver == bytecode::Receiver::Local) continue;
                     const auto owner = tables->Identity(write.destination.field.owner, ownPackage);
                     if (owner.empty()) continue;
-                    auto correlation = ownerCorrelation(owner);
-                    if (correlation.empty()) continue;
-                    ++writeCount;
-                    if (writes.size() >= kMaxWritesListed) continue;
                     std::string property;
                     const auto& segments = write.destination.field.segments;
                     for (auto it = segments.rbegin(); it != segments.rend(); ++it) {
@@ -563,12 +608,25 @@ std::string AnalyzeStaticSymbols(const std::string& report, const fs::path& game
                         property += *it;
                         if (property.size() > 1024) break;
                     }
-                    writes.push_back({path, key, function.identity, owner, std::move(property),
-                                      std::move(correlation), write.destination.receiver,
-                                      write.diskOffset, write.memoryOffset, isMerged});
+                    if (property.empty()) continue;
+                    cache::Assignment assignment{function.identity, owner, std::move(property),
+                        write.destination.receiver, write.diskOffset, write.memoryOffset};
+                    collect(assignment, path, key, isMerged);
+                    if (completed.writes.size() < cache::kMaxWrites && cacheable)
+                        completed.writes.push_back(std::move(assignment));
+                    else cacheable = false;
                 }
             }
+            // Never cache a partial or unavailable scan as a complete one.
+            if (cacheable && functionAttempts - attemptsStart == functions.size() &&
+                scriptsUnavailable == unavailableStart) {
+                completed.functions = functions.size();
+                completed.workBytes = writeBytes - workStart;
+                entry->scan = std::move(completed);
+                archive.Put(file, *entry);
+            }
         }
+        if (archive.Save()) ++savedArchives;
     }
     for (auto& hit : hits)
         for (const auto& match : hit.matches)
@@ -587,6 +645,10 @@ std::string AnalyzeStaticSymbols(const std::string& report, const fs::path& game
     out << "analysis.paks_unreadable  : " << skipped << "\n";
     out << "analysis.headers_read     : " << inspected << " of " << attempted << "\n";
     out << "analysis.header_bytes     : " << bytes << "\n";
+    out << "cache.table_hits          : " << tableHits << "\n";
+    out << "cache.table_misses        : " << tableMisses << "\n";
+    out << "cache.write_scan_hits     : " << scanHits << "\n";
+    out << "cache.archives_saved      : " << savedArchives << "\n";
     out << "analysis.headers_not_parsed : " << attempted - inspected << "\n";
     out << "analysis.ownership        : " << (ownership.valid ? "verified_current_installation" :
         ownership.stale ? "stale" : ownership.present ? "invalid" : "unavailable") << "\n";

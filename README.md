@@ -551,3 +551,16 @@ unsupported layouts. The post-exit report now lists bounded class-related assign
 from symbol-matching mod packages, separately from import/name rankings.
 It does not infer a runtime receiver or causal property value. Real cooked
 Blueprint fixtures and full integration tests are still required.
+
+### Persistent static analysis cache
+
+The post-exit loader stores parsed resource tables and completed, bounded
+assignment scans per physical PAK in `Binaries/Win64/bpcrash-analysis-cache/`
+(or the directory beside the configured game executable). It recomputes
+crash-specific rankings and ownership on every report. Cache fingerprints
+include canonical PAK path, size, native modification time and hashes of the
+first and last 64 KiB; these are not full content hashes. Parser version changes,
+ordinary PAK replacements and invalid cache files cause a fresh scan. Partial
+script scans are not cached as complete. Each cache file is limited to 24 MiB;
+old cache files are pruned toward 128 MiB total after successful writes. Cache
+IO failures are nonfatal; the directory can be deleted when the reporter is idle.
