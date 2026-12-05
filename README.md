@@ -536,3 +536,8 @@ the fingerprint and source table validate. Generated, mixed and ambiguous
 packages do not get a single owner. The reporter still analyzes physical PAKs
 without Mintfixed or either manifest. Neither runtime hooks nor dependencies
 are changed.
+
+The package reader also exposes typed UFunction export discovery and bounded
+payload views for inline and split `.uasset`/`.uexp` layouts. These are
+preparatory interfaces for a future bytecode decoder, not a bytecode parser.
+They do not yet extract the UStruct script stream or report property writes.
