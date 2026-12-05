@@ -85,18 +85,29 @@ namespace
     }
 
     /*
-    Is `needle` (the target exe name, e.g. "FSD-Win64-Shipping.exe") present in this pid's
-    command line? /proc/<pid>/comm is truncated to 15 bytes, far short of a real game's exe name,
-    so this reads cmdline instead -- NUL-separated argv, and Wine's own process for a Proton game
-    carries the exe name in there (as its argv[0] or an early argument) the same way `pgrep -f`
-    would find it.
+    Is this pid the target exe itself (e.g. "FSD-Win64-Shipping.exe")? /proc/<pid>/comm is
+    truncated to 15 bytes, far short of a real game's exe name, so this reads cmdline instead --
+    NUL-separated argv. Wine rewrites its process's argv[0] to the exe's path; if a wine loader is
+    still in argv[0], the exe is argv[1]. Only those fields are compared, by file name: Steam's
+    reaper, the proton script and Proton's steam.exe helper all carry the exe path as a later
+    argument and start before the game, and matching them would spend the one attempt on them.
     */
     bool CmdlineContains(int pid, const std::string& needleLower)
     {
         std::ifstream in("/proc/" + std::to_string(pid) + "/cmdline", std::ios::binary);
         if (!in) return false;
         std::string data((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-        return Lower(data).find(needleLower) != std::string::npos;
+
+        auto fileName = [](const std::string& arg)
+        {
+            const size_t slash = arg.find_last_of("/\\");
+            return Lower(slash == std::string::npos ? arg : arg.substr(slash + 1));
+        };
+        const size_t end0 = data.find('\0');
+        const std::string arg0 = fileName(data.substr(0, end0));
+        if (arg0 == needleLower) return true;
+        if (arg0.rfind("wine", 0) != 0 || end0 == std::string::npos) return false;
+        return fileName(data.substr(end0 + 1, data.find('\0', end0 + 1) - (end0 + 1))) == needleLower;
     }
 
     // First pid whose cmdline matches, or 0. Not cached: a poll-once-a-second scan of /proc is

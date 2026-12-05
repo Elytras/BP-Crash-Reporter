@@ -69,7 +69,7 @@ namespace bpc::bytecode
         default: break;
         }
 
-        if (callee[0]) ::sprintf_s(out, cap, "%s -> %s", name, callee);
-        else           ::sprintf_s(out, cap, "%s", name);
+        if (callee[0]) ::_snprintf_s(out, cap, _TRUNCATE, "%s -> %s", name, callee);
+        else           ::_snprintf_s(out, cap, _TRUNCATE, "%s", name);
     }
 }
