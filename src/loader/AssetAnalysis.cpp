@@ -435,7 +435,7 @@ std::string AnalyzeStaticSymbols(const std::string& report, const fs::path& game
         fs::path pak;
         std::string package;
         bool merged = false;
-        std::vector<std::size_t> matches;
+        std::vector<symbols::Match> matches;
         double score = 0;
     };
     std::vector<Hit> hits;
@@ -459,21 +459,25 @@ std::string AnalyzeStaticSymbols(const std::string& report, const fs::path& game
             auto data = reader.Read(file);
             if (data.size() > kMaxHeaderBytes - bytes) { capped = true; break; }
             bytes += data.size();
-            if (data.size() < 4 || static_cast<unsigned char>(data[0]) != 0xc1 ||
-                static_cast<unsigned char>(data[1]) != 0x83 || static_cast<unsigned char>(data[2]) != 0x2a ||
-                static_cast<unsigned char>(data[3]) != 0x9e) continue;
+            const auto tables = package::Parse(data);
+            if (!tables) continue;
             const auto key = shared::PackageKey(file, project);
             if (key.empty()) continue;
             ++inspected;
-            auto matches = matcher.Match(data);
+            const auto root = project + "/content/";
+            std::string ownPackage;
+            if (key.starts_with(root)) ownPackage = "/Game/" + key.substr(root.size());
+            else if (key.starts_with("engine/content/")) ownPackage = "/Engine/" + key.substr(15);
+            auto matches = matcher.MatchTables(*tables, ownPackage);
             if (matches.empty()) continue;
-            for (const auto i : matches) ++frequencies[i];
+            for (const auto& match : matches) ++frequencies[match.symbol];
             hits.push_back({path, key, isMerged, std::move(matches)});
         }
     }
     for (auto& hit : hits)
-        for (const auto i : hit.matches)
-            hit.score += symbols::Weight(sought[i].relevance, inspected, frequencies[i]);
+        for (const auto& match : hit.matches)
+            hit.score += symbols::Weight(sought[match.symbol].relevance, inspected, frequencies[match.symbol]) *
+                         (match.type == "ambiguous" ? 1.0 : symbols::Strength(match.kind));
     std::sort(hits.begin(), hits.end(), [](const Hit& a, const Hit& b) {
         if (a.score != b.score) return a.score > b.score;
         if (a.package != b.package) return a.package < b.package;
@@ -481,12 +485,13 @@ std::string AnalyzeStaticSymbols(const std::string& report, const fs::path& game
     });
     std::ostringstream out;
     out << "\n" << kSymbolsMarker << "\n";
-    out << "analysis.mode             : serialized_name_heuristic\n";
+    out << "analysis.mode             : ue4_27_resource_maps\n";
     out << "analysis.coverage         : " << (capped ? "capped" : skipped || inspected != attempted ? "partial" : "discovered_paks") << "\n";
     out << "analysis.paks_attempted   : " << paksRead << " of " << paks.size() << "\n";
     out << "analysis.paks_unreadable  : " << skipped << "\n";
     out << "analysis.headers_read     : " << inspected << " of " << attempted << "\n";
     out << "analysis.header_bytes     : " << bytes << "\n";
+    out << "analysis.headers_not_parsed : " << attempted - inspected << "\n";
     out << "analysis.ownership        : " << (ownership.valid ? "verified_current_installation" :
         ownership.stale ? "stale" : ownership.present ? "invalid" : "unavailable") << "\n";
     if (ownership.present && !ownership.valid)
@@ -502,8 +507,12 @@ std::string AnalyzeStaticSymbols(const std::string& report, const fs::path& game
         out << prefix << "package : " << SafeText(hit.package, 512) << "\n";
         out << prefix << "pak     : " << SafeText(PathUtf8(hit.pak), 1024) << "\n";
         out << prefix << "score   : " << hit.score << "\n";
-        for (const auto s : hit.matches)
-            out << prefix << "name    : " << SafeText(sought[s].name, 128) << "\n";
+        for (const auto& match : hit.matches) {
+            out << prefix << "name    : " << SafeText(sought[match.symbol].name, 128) << "\n";
+            out << prefix << "evidence: " << symbols::Label(match.kind) << "\n";
+            if (!match.identity.empty()) out << prefix << "identity: " << SafeText(match.identity, 512) << "\n";
+            if (!match.type.empty()) out << prefix << "type    : " << SafeText(match.type, 256) << "\n";
+        }
         if (!hit.merged) continue;
         if (const auto* owner = ownership.Find(hit.package)) {
             out << prefix << "ownership : " << owner->status << "\n";
@@ -521,7 +530,7 @@ std::string AnalyzeStaticSymbols(const std::string& report, const fs::path& game
     out << "verdict                   : " << (hits.empty() ? "no_name_matches_in_inspected_headers" :
         "potential_static_relationships") << "\n";
     out << "verification.causation    : not_established\n";
-    out << "          Names alone do not prove imports, calls, property writes, runtime execution or causation.\n"
+    out << "          Name-map matches are weak; even resolved imports do not prove calls, property writes, execution or causation.\n"
            "          Unreadable/unsupported PAKs, limits, native setters and data-only mods can hide relationships.\n"
            "          Physical PAK discovery is not proof of runtime mounting; snapshot matches describe the current install.\n";
     return out.str();
