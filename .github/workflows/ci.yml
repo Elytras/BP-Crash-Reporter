@@ -28,7 +28,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install toolchain
-        run: apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y g++ clang mingw-w64 cmake ninja-build
+        run: apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y git ca-certificates g++ clang mingw-w64 cmake ninja-build
       - name: Cross-build the Windows PE pair (mingw + clang)
         run: |
           cmake -B build-linux -G Ninja -DCMAKE_TOOLCHAIN_FILE=cmake/linux-mingw-clang.toolchain.cmake
