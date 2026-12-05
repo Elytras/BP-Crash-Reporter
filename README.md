@@ -514,3 +514,21 @@ MIT, see [LICENSE](LICENSE).
 - [nlohmann/json](https://github.com/nlohmann/json) v3.12.0 (MIT), header-only, fetched and SHA-256 pinned by CMake.
 - [Dumper-7](https://github.com/Encryqed/Dumper-7). The generic FNamePool, GObjects and
   ProcessEvent resolution techniques in `src/dll/Endpoint.cpp` are cut-down ports of its scanners.
+
+
+### Experimental static Blueprint symbol evidence
+
+After exit, the loader can match the active Blueprint stack, typed local object
+references and clearly labelled invalid return-value locals against serialized
+ASCII names in discovered mod PAK headers. It ranks package copies using
+symbol rarity in the inspected corpus. This initial pass is a bounded name
+heuristic, **not** an import-table or bytecode parser; it does not establish
+property writes or causation. Unsupported entries and scan limits are reported.
+
+An optional Mintfixed `package_ownership.json` (see
+[the proposed contract](https://github.com/Wasserkleber/mintfixed/pull/19))
+maps packages in the current merged PAK to their original effective mod when
+the fingerprint and source table validate. Generated, mixed and ambiguous
+packages do not get a single owner. The reporter still analyzes physical PAKs
+without Mintfixed or either manifest. Neither runtime hooks nor dependencies
+are changed.
