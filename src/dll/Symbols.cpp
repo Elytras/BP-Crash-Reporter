@@ -285,7 +285,8 @@ bool bpc::sym::Resolve(const void* addr, char* out, size_t cap)
     wname = wname ? wname + 1 : wpath;
 
     char name[128];
-    ::WideCharToMultiByte(CP_UTF8, 0, wname, -1, name, sizeof(name), nullptr, nullptr);
+    if (!::WideCharToMultiByte(CP_UTF8, 0, wname, -1, name, sizeof(name), nullptr, nullptr))
+        ::strncpy_s(name, "?", _TRUNCATE);   // name over 127 UTF-8 bytes: the buffer is left unterminated
 
     const auto rva = reinterpret_cast<uintptr_t>(addr) - reinterpret_cast<uintptr_t>(mod);
 
@@ -307,18 +308,20 @@ bool bpc::sym::Resolve(const void* addr, char* out, size_t cap)
                    +0x1B13 into "CheatGodMode_Implementation" is a guess rather than a fact. Past
                    a plausible function size we lead with module+RVA and demote the symbol to a
                    hint, and drop it entirely if the displacement is nonsense. */
-                if (disp == 0)              ::sprintf_s(out, cap, "%s!%s", name, si->Name);
-                else if (disp <= 0x1000)    ::sprintf_s(out, cap, "%s!%s+0x%llX", name, si->Name, disp);
-                else if (disp <= 0x100000)  ::sprintf_s(out, cap, "%s+0x%zX  (nearest: %s+0x%llX)",
-                                                        name, rva, si->Name, disp);
-                else                        ::sprintf_s(out, cap, "%s+0x%zX", name, rva);
+                // Truncating formats: a long template name overflowing `out` would make sprintf_s
+                // call the CRT's invalid-parameter handler, which fastfails the whole process.
+                if (disp == 0)              ::_snprintf_s(out, cap, _TRUNCATE, "%s!%s", name, si->Name);
+                else if (disp <= 0x1000)    ::_snprintf_s(out, cap, _TRUNCATE, "%s!%s+0x%llX", name, si->Name, disp);
+                else if (disp <= 0x100000)  ::_snprintf_s(out, cap, _TRUNCATE, "%s+0x%zX  (nearest: %s+0x%llX)",
+                                                          name, rva, si->Name, disp);
+                else                        ::_snprintf_s(out, cap, _TRUNCATE, "%s+0x%zX", name, rva);
                 return true;
             }
         }
         __except (EXCEPTION_EXECUTE_HANDLER) { /* fall through to module+RVA */ }
     }
 
-    ::sprintf_s(out, cap, "%s+0x%zX", name, rva);
+    ::_snprintf_s(out, cap, _TRUNCATE, "%s+0x%zX", name, rva);
     return true;
 }
 

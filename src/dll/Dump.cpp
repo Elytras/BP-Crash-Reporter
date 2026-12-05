@@ -376,7 +376,7 @@ namespace
             char mn[128], mv[256], part[420];
             names::Of(m, mn, sizeof(mn));
             RenderValue(v, static_cast<FProperty*>(m), mv, sizeof(mv), depth + 1);
-            ::sprintf_s(part, "%s%s=%s", n ? ", " : "", mn, mv);
+            ::_snprintf_s(part, _TRUNCATE, "%s%s=%s", n ? ", " : "", mn, mv);
             ::strncat_s(out, cap, part, _TRUNCATE);
             ++n;
         }
@@ -451,7 +451,7 @@ namespace
                 char cn[128] = "?", on[256];
                 if (!plat::BadRead(o->Class, sizeof(UObject))) names::Of(o->Class, cn, sizeof(cn));
                 names::Of(o, on, sizeof(on));
-                ::sprintf_s(out, cap, "%s'%s' @0x%p", cn, on, o);
+                ::_snprintf_s(out, cap, _TRUNCATE, "%s'%s' @0x%p", cn, on, o);
             }
         }
         else if (cf & CAST_FStructProperty) RenderStruct(v, static_cast<FStructProperty*>(p), out, cap, depth);
@@ -475,7 +475,7 @@ namespace
                     // Inner->Offset is 0 within an element, so the element base IS the value base.
                     RenderValue(static_cast<const uint8_t*>(arr->Data) + i * ap->Inner->ElementSize,
                                 ap->Inner, ev, sizeof(ev), depth + 1);
-                    ::sprintf_s(part, "%s%s", i ? ", " : "", ev);
+                    ::_snprintf_s(part, _TRUNCATE, "%s%s", i ? ", " : "", ev);
                     ::strncat_s(out, cap, part, _TRUNCATE);
                 }
                 ::strncat_s(out, cap, arr->Num > show ? ", ...}" : "}", _TRUNCATE);
@@ -490,7 +490,7 @@ namespace
             char tn[128] = "?";
             if (!plat::BadRead(p->ClassPrivate, sizeof(FFieldClass)))
                 names::Decode(p->ClassPrivate->Name, tn, sizeof(tn));
-            ::sprintf_s(out, cap, "<%s>", tn);
+            ::_snprintf_s(out, cap, _TRUNCATE, "<%s>", tn);
         }
     }
 
