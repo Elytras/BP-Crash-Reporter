@@ -436,7 +436,7 @@ std::string AnalyzeStaticSymbols(const std::string& report, const fs::path& game
     const auto sought = symbols::FromReport(report);
     const auto frameInstructions = symbols::FrameInstructions(report);
     if (sought.empty() && frameInstructions.empty()) return {};
-    constexpr std::size_t kMaxPackages = 20000, kMaxListed = 10, kMaxPaks = 256;
+    constexpr std::size_t kMaxPackages = 20000, kMaxPaks = 256;
     constexpr std::size_t kMaxHeaderBytes = 256 * 1024 * 1024;
     const symbols::Matcher matcher(sought);
     const auto merged = shared::ProjectDir(gameExe) / "Content" / "Paks" / "mods_P.pak";
@@ -458,25 +458,22 @@ std::string AnalyzeStaticSymbols(const std::string& report, const fs::path& game
     // exact stack package are opened for bytecode inspection. Unknown
     // code is never resynchronized.
     constexpr std::size_t kMaxWritePackages = 512, kMaxFunctions = 20000,
-                          kMaxWriteBytes = 128 * 1024 * 1024, kMaxWritesListed = 12,
-                          kMaxGeneratedWritesListed = 6, kMaxGeneratedListed = 5, kMaxEvidenceListed = 3;
+                          kMaxWriteBytes = 128 * 1024 * 1024;
     struct RelatedWrite {
         fs::path pak;
         std::string package, function, owner, property, correlation;
         bytecode::Receiver receiver;
-        std::size_t diskOffset, memoryOffset;
+        mutable std::size_t diskOffset, memoryOffset;
         bool merged, generated;
         int relevance;
-        std::size_t occurrences = 1;
+        mutable std::size_t occurrences = 1;
     };
-    std::vector<RelatedWrite> writes;
     struct FrameMapping {
         fs::path pak;
         std::string package, function, opcode;
         std::size_t frame, diskOffset, memoryOffset;
         bool merged;
     };
-    constexpr std::size_t kMaxFrameMappings = 32;
     std::vector<FrameMapping> frameMappings;
     std::size_t mappedCopies = 0;
     std::size_t writePackages = 0, writePackagesSkipped = 0, functionAttempts = 0,
@@ -523,34 +520,28 @@ std::string AnalyzeStaticSymbols(const std::string& report, const fs::path& game
         if (x.relevance != y.relevance) return x.relevance > y.relevance;
         return writeKey(x) < writeKey(y);
     };
-    // Maintain separate bounded top lists. Identical destinations in the same
-    // function/copy share one row; retain the earliest instruction as an example.
-    // The rank does not depend on occurrence count, making bounded merging
-    // deterministic even when a group falls below the display cut.
-    const auto retainWrite = [&](std::vector<RelatedWrite>& destination, RelatedWrite value) {
-        for (auto& existing : destination) {
-            if (writeKey(existing) != writeKey(value)) continue;
-            existing.occurrences += value.occurrences;
+    // Group every discovered destination using an ordered index rather than
+    // a linear scan of the previously capped display list. Only non-key
+    // fields are mutable; the ordering key never changes.
+    const auto byKey = [&](const RelatedWrite& a, const RelatedWrite& b) {
+        return writeKey(a) < writeKey(b);
+    };
+    using WriteGroups = std::set<RelatedWrite, decltype(byKey)>;
+    WriteGroups writes(byKey);
+    const auto retainWrite = [&](WriteGroups& destination, RelatedWrite value) {
+        const auto at = destination.lower_bound(value);
+        if (at != destination.end() && !byKey(value, *at)) {
+            at->occurrences += value.occurrences;
             if (std::tie(value.memoryOffset, value.diskOffset) <
-                std::tie(existing.memoryOffset, existing.diskOffset)) {
-                existing.memoryOffset = value.memoryOffset;
-                existing.diskOffset = value.diskOffset;
+                std::tie(at->memoryOffset, at->diskOffset)) {
+                at->memoryOffset = value.memoryOffset;
+                at->diskOffset = value.diskOffset;
             }
-            return;
-        }
-        const auto at = std::lower_bound(destination.begin(), destination.end(), value, betterWrite);
-        const bool isGenerated = value.generated;
-        destination.insert(at, std::move(value));
-        const auto limit = isGenerated ? kMaxGeneratedWritesListed : kMaxWritesListed;
-        const auto count = static_cast<std::size_t>(std::count_if(destination.begin(), destination.end(),
-            [&](const auto& write) { return write.generated == isGenerated; }));
-        if (count > limit) {
-            const auto last = std::find_if(destination.rbegin(), destination.rend(),
-                [&](const auto& write) { return write.generated == isGenerated; });
-            destination.erase(std::prev(last.base()));
+        } else {
+            destination.emplace_hint(at, std::move(value));
         }
     };
-    const auto collect = [&](std::vector<RelatedWrite>& destination, const cache::Assignment& assignment,
+    const auto collect = [&](WriteGroups& destination, const cache::Assignment& assignment,
                              const fs::path& path, const std::string& key, bool isMerged) {
         auto [correlation, relevance] = ownerCorrelation(assignment.owner);
         if (correlation.empty()) return;
@@ -571,7 +562,7 @@ std::string AnalyzeStaticSymbols(const std::string& report, const fs::path& game
         std::error_code ec;
         const bool isMerged = fs::equivalent(path, merged, ec) && !ec;
         const auto hitStart = hits.size();
-        std::vector<RelatedWrite> archiveWrites;
+        WriteGroups archiveWrites(byKey);
         std::vector<FrameMapping> archiveMappings;
         const auto mappingCountStart = mappedCopies;
         const auto inspectedStart = inspected, decodedStart = scriptsDecoded;
@@ -694,9 +685,8 @@ std::string AnalyzeStaticSymbols(const std::string& report, const fs::path& game
                         const auto* expression = bytecode::AtMemoryOffset(decoded, frame.offset);
                         if (!expression || frame.opcode != bytecode::OpName(expression->opcode)) continue;
                         ++mappedCopies;
-                        if (archiveMappings.size() < kMaxFrameMappings)
-                            archiveMappings.push_back({path, key, function.identity, frame.opcode, frame.frame,
-                                expression->diskOffset, expression->memoryOffset, isMerged});
+                        archiveMappings.push_back({path, key, function.identity, frame.opcode, frame.frame,
+                            expression->diskOffset, expression->memoryOffset, isMerged});
                     }
                 }
                 for (const auto& write : decoded.writes) {
@@ -745,11 +735,12 @@ std::string AnalyzeStaticSymbols(const std::string& report, const fs::path& game
             scriptsUnavailable += scriptsDecoded - decodedStart;
             scriptsDecoded = decodedStart;
         } else {
-            for (auto& write : archiveWrites) retainWrite(writes, std::move(write));
-            for (auto& mapping : archiveMappings) {
-                if (frameMappings.size() >= kMaxFrameMappings) break;
+            writes.merge(archiveWrites);
+            // Normally disjoint physical PAK keys; merge any overlapping
+            // keys defensively, preserving counts and the example offset.
+            for (const auto& write : archiveWrites) retainWrite(writes, write);
+            for (auto& mapping : archiveMappings)
                 frameMappings.push_back(std::move(mapping));
-            }
             if (archive.Save()) ++savedArchives;
         }
     }
@@ -827,7 +818,7 @@ std::string AnalyzeStaticSymbols(const std::string& report, const fs::path& game
     out << std::fixed << std::setprecision(2);
     out << "static_mod_rank.total      : " << modRanks.size() << "\n";
     out << "static_mod_rank.method     : strongest_match_per_symbol_verified_effective_owner_only\n";
-    for (std::size_t i = 0; i < modRanks.size() && i < kMaxListed; ++i) {
+    for (std::size_t i = 0; i < modRanks.size(); ++i) {
         const auto& mod = modRanks[i];
         const auto prefix = "static_mod_rank[" + std::to_string(i + 1) + "].";
         out << prefix << "mod : " << SafeText(ownership.sourceMods.at(mod.order).name)
@@ -836,8 +827,6 @@ std::string AnalyzeStaticSymbols(const std::string& report, const fs::path& game
             << "; distinct_symbols=" << mod.strongest.size() << "\n";
         out << prefix << "best_package : " << SafeText(mod.bestPackage, 512) << "\n";
     }
-    if (modRanks.size() > kMaxListed)
-        out << "static_mod_rank.omitted    : " << modRanks.size() - kMaxListed << "\n";
     const auto ownershipLines = [&](const std::string& prefix, const std::string& key, bool isMerged) {
         if (const auto* owner = packageOwner(key, isMerged)) {
             out << prefix << "ownership : " << owner->status << "\n";
@@ -855,11 +844,29 @@ std::string AnalyzeStaticSymbols(const std::string& report, const fs::path& game
     out << "ranked_packages.total     : " << hits.size() << "\n";
     out << "ranked_packages.non_generated_or_unresolved : " << hits.size() - generatedHits << "\n";
     out << "generated_packages.total  : " << generatedHits << "\n";
+    std::map<std::string, std::vector<std::string>> possibleSources;
+    if (context) {
+        for (const auto& hit : hits)
+            if (hit.merged && !packageOwner(hit.package, true))
+                possibleSources.try_emplace(hit.package);
+        if (!possibleSources.empty()) {
+            for (const auto& mod : context->installedMods) {
+                std::set<std::string> seen;
+                for (const auto& indexed : mod.archiveIndex.paks)
+                    for (const auto& file : indexed.packages) {
+                        auto key = shared::PackageKey(file, project);
+                        const auto it = possibleSources.find(key);
+                        if (it != possibleSources.end() && seen.insert(std::move(key)).second)
+                            it->second.push_back(SafeText(mod.name) + " (integration_order " +
+                                std::to_string(mod.integrationOrder) + ")");
+                    }
+            }
+        }
+    }
     std::size_t listed = 0, listedGenerated = 0;
     for (const auto& hit : hits) {
         const bool isGenerated = generated(hit.package, hit.merged);
         auto& index = isGenerated ? listedGenerated : listed;
-        if (index >= (isGenerated ? kMaxGeneratedListed : kMaxListed)) continue;
         const auto prefix = std::string(isGenerated ? "generated_match[" : "symbol_match[") +
             std::to_string(++index) + "].";
         out << prefix << "package : " << SafeText(hit.package, 512) << "\n";
@@ -867,14 +874,10 @@ std::string AnalyzeStaticSymbols(const std::string& report, const fs::path& game
         out << prefix << "score   : " << hit.score << "\n";
         ownershipLines(prefix, hit.package, hit.merged);
         if (hit.merged && !packageOwner(hit.package, true)) {
-            const auto possible = ModsShipping(context, hit.package, project);
-            std::size_t n = 0;
-            for (const auto& mod : possible) {
-                if (n++ == kMaxEvidenceListed) break;
-                out << prefix << "possible_source : " << mod << "\n";
-            }
-            if (possible.size() > kMaxEvidenceListed)
-                out << prefix << "possible_sources_omitted : " << possible.size() - kMaxEvidenceListed << "\n";
+            const auto possible = possibleSources.find(hit.package);
+            if (possible != possibleSources.end())
+                for (const auto& mod : possible->second)
+                    out << prefix << "possible_source : " << mod << "\n";
         }
         auto matches = hit.matches;
         const auto weight = [&](const auto& match) {
@@ -884,7 +887,7 @@ std::string AnalyzeStaticSymbols(const std::string& report, const fs::path& game
         std::stable_sort(matches.begin(), matches.end(), [&](const auto& a, const auto& b) {
             return weight(a) > weight(b);
         });
-        for (std::size_t i = 0; i < matches.size() && i < kMaxEvidenceListed; ++i) {
+        for (std::size_t i = 0; i < matches.size(); ++i) {
             const auto& match = matches[i];
             out << prefix << "name    : " << SafeText(sought[match.symbol].name, 128)
                 << " (relevance=" << sought[match.symbol].relevance << ")\n";
@@ -897,13 +900,7 @@ std::string AnalyzeStaticSymbols(const std::string& report, const fs::path& game
             if (!match.identity.empty())
                 out << prefix << "identity: " << SafeText(match.identity, 512) << "\n";
         }
-        if (matches.size() > kMaxEvidenceListed)
-            out << prefix << "evidence_omitted : " << matches.size() - kMaxEvidenceListed << "\n";
     }
-    if (hits.size() - generatedHits > listed)
-        out << "ranked_packages.omitted   : " << hits.size() - generatedHits - listed << "\n";
-    if (generatedHits > listedGenerated)
-        out << "generated_packages.omitted : " << generatedHits - listedGenerated << "\n";
     out << "verdict                   : " << (hits.empty() ? "no_name_matches_in_inspected_headers" :
         "potential_static_relationships") << "\n";
     out << "frame_map.scope           : inspected_mod_pak_copies_only\n";
@@ -921,8 +918,6 @@ std::string AnalyzeStaticSymbols(const std::string& report, const fs::path& game
         ownershipLines(prefix, mapping.package, mapping.merged);
         out << prefix << "verification  : matching_identity_size_opcode_not_loaded_copy_proof\n";
     }
-    if (mappedCopies > frameMappings.size())
-        out << "frame_map.omitted         : " << mappedCopies - frameMappings.size() << "\n";
     out << "write_scan.scope          : functions_in_symbol_or_frame_matching_packages\n";
     out << "write_scan.coverage       : " << (writeCapped || capped ? "capped" :
         writePackagesSkipped || scriptsUnavailable || skipped || changedPaks || inspected != attempted ? "partial" : "inspected_candidates") << "\n";
@@ -932,8 +927,14 @@ std::string AnalyzeStaticSymbols(const std::string& report, const fs::path& game
     out << "write_scan.scripts_decoded    : " << scriptsDecoded << "\n";
     out << "write_scan.scripts_unavailable: " << scriptsUnavailable << "\n";
     out << "write_scan.related_writes     : " << writeCount << "\n";
+    std::vector<const RelatedWrite*> orderedWrites;
+    orderedWrites.reserve(writes.size());
+    for (const auto& write : writes) orderedWrites.push_back(&write);
+    std::sort(orderedWrites.begin(), orderedWrites.end(),
+        [&](const auto* a, const auto* b) { return betterWrite(*a, *b); });
     std::size_t listedWrites = 0, listedGeneratedWrites = 0, represented = 0;
-    for (const auto& write : writes) {
+    for (const auto* item : orderedWrites) {
+        const auto& write = *item;
         auto& index = write.generated ? listedGeneratedWrites : listedWrites;
         const auto prefix = std::string(write.generated ? "generated_write[" : "static_write[") +
             std::to_string(++index) + "].";
@@ -954,7 +955,6 @@ std::string AnalyzeStaticSymbols(const std::string& report, const fs::path& game
     out << "write_scan.listed_groups  : " << listedWrites << "\n";
     out << "write_scan.generated_groups : " << listedGeneratedWrites << "\n";
     out << "write_scan.represented_assignments : " << represented << "\n";
-    if (writeCount > represented) out << "write_scan.omitted        : " << writeCount - represented << "\n";
     out << "write_scan.verdict        : " << (writeCount ? "potential_class_related_assignments" :
         "no_related_direct_assignments_found_in_decoded_scripts") << "\n";
     out << "          Assignments are grouped by destination/function/PAK; offsets show one example.\n"

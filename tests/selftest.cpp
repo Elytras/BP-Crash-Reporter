@@ -1184,6 +1184,50 @@ void TestPakCompatibility()
         }
         const auto ownedWarm = analyse("static-owned-warm.txt", reportWithFrame.c_str());
         CHECK(evidenceOnly(ownedWarm) == evidenceOnly(owned));
+
+        // Exceed the previous display limits for both original and generated
+        // packages/assignments. All effective owners must be printed.
+        manifest["source_mods"] = json::array();
+        manifest["packages"] = json::array();
+        std::vector<PakFile> manyFiles;
+        for (int i = 0; i < 19; ++i) {
+            const bool isGenerated = i >= 12;
+            const auto name = "BP_Many" + std::to_string(i);
+            const auto key = "fsd/content/mod/" + symbols::Folded(name);
+            if (!isGenerated)
+                manifest["source_mods"].push_back({{"integration_order", i},
+                    {"name", "Owner " + std::to_string(i)}, {"provider", "file"},
+                    {"modio_mod_id", nullptr}, {"modio_file_id", nullptr}});
+            manyFiles.push_back({name + ".uasset", writeHeader});
+            manyFiles.push_back({name + ".uexp", writePayload});
+            const json record = isGenerated
+                ? json{{"effective_provider", {{"kind", "generated"}}}, {"candidates", json::object()}}
+                : json{{"effective_provider", {{"kind", "mod"}, {"integration_order", i}}},
+                       {"candidates", {{std::to_string(i), "won"}}}};
+            manifest["packages"].push_back({{"package", key},
+                {"status", isGenerated ? "generated" : "effective"},
+                {"effective_mod_order", isGenerated ? json(nullptr) : json(i)},
+                {"files", {{key + ".uasset", record}, {key + ".uexp", record}}}});
+        }
+        WritePak(merged, "FSD/Content/Mod/", manyFiles);
+        const auto manyMs = mintfixed::FileModifiedUnixMs(merged);
+        CHECK(manyMs.has_value());
+        manifest["installed_pak"] = {{"path", shared::PathUtf8(merged)}, {"exists", true},
+            {"byte_size", fs::file_size(merged)}, {"modified_unix_ms", manyMs.value_or(0ULL)}};
+        { std::ofstream out(directory / "package_ownership.json"); out << manifest.dump(); }
+        CHECK(mintfixed::LoadOwnership(exe).valid);
+        const auto full = analyse("static-all.txt", reportText.c_str());
+        CHECK(has(full, "static_mod_rank.total      : 12"));
+        CHECK(has(full, "static_mod_rank[12].mod : "));
+        CHECK(has(full, "symbol_match[12].package : "));
+        CHECK(has(full, "generated_packages.total  : 7"));
+        CHECK(has(full, "generated_match[7].package : "));
+        CHECK(has(full, "write_scan.related_writes     : 57"));
+        CHECK(has(full, "write_scan.listed_groups  : 24"));
+        CHECK(has(full, "write_scan.generated_groups : 14"));
+        CHECK(has(full, "write_scan.represented_assignments : 57"));
+        CHECK(has(full, "static_write[24].property"));
+        CHECK(has(full, "generated_write[14].property"));
     }
     // Neither fatal nor Blueprint evidence: no compatibility/static section.
     const std::string plainCrash = analyse("plain.txt", "assert  : Assertion failed: x\n");
