@@ -32,6 +32,7 @@ does the same by hand.
 */
 
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -48,6 +49,28 @@ namespace fs = std::filesystem;
 
 namespace
 {
+    // True when the file at `path` holds exactly these bytes. A loaded DLL stays readable, so this
+    // works while a game has the live copy locked.
+    bool SameBytes(const fs::path& path, const void* data, size_t size)
+    {
+        std::error_code ec;
+        if (fs::file_size(path, ec) != size || ec) return false;
+        std::string have(size, '\0');
+        std::ifstream in(path, std::ios::binary);
+        return in.read(have.data(), size) && std::memcmp(have.data(), data, size) == 0;
+    }
+
+    // The live copy differs from this build but could not be replaced (a running game holds it):
+    // keep injecting it, but say so.
+    bool KeepStaleLive(const fs::path& live)
+    {
+        if (!fs::exists(live)) return false;
+        std::printf("Warning: could not update %ls (a running game probably has it loaded), so the "
+                    "old build stays injected. Close the game and restart the loader to update it.\n",
+                    live.c_str());
+        return true;
+    }
+
     /*
     Produces the DLL that actually gets injected, bpcrash_live.dll, beside this exe.
 
@@ -73,19 +96,25 @@ namespace
             const void* data = blob ? ::LockResource(blob) : nullptr;
             if (data && size)
             {
-                // Same size means same build, so leave it alone; a re-run then works while it is loaded.
-                if (fs::exists(live) && fs::file_size(live, ec) == size) return true;
+                // Same bytes means same build, so leave it alone; a re-run then works while it is loaded.
+                // Size alone is not enough: PE files are padded, so a small fix often keeps the size.
+                if (SameBytes(live, data, size)) return true;
                 std::ofstream out(live, std::ios::binary | std::ios::trunc);
                 if (out) { out.write(static_cast<const char*>(data), size); return true; }
-                return fs::exists(live);   // locked, so the existing copy is this same build
+                return KeepStaleLive(live);
             }
         }
 
         // No embedded payload: stage from the loose DLL beside us.
         if (!fs::exists(src)) return fs::exists(live);
-        if (fs::exists(live) && fs::file_size(live, ec) == fs::file_size(src, ec)) return true;
+        std::string bytes;
+        {
+            std::ifstream in(src, std::ios::binary);
+            bytes.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+        }
+        if (SameBytes(live, bytes.data(), bytes.size())) return true;
         fs::copy_file(src, live, fs::copy_options::overwrite_existing, ec);
-        return !ec || fs::exists(live);
+        return !ec || KeepStaleLive(live);
     }
 
     std::string Trim(std::string s)
