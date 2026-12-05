@@ -50,6 +50,7 @@ namespace bpc::pak
     private:
         std::ifstream in_;
         bool ok_ = false;
+        std::uint64_t dataEnd_ = 0; // earliest index region; payloads must precede it
         std::unordered_map<std::string, std::int32_t> files_;
         std::vector<char> encoded_;
         std::string methods_[5];

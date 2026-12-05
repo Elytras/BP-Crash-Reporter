@@ -634,7 +634,14 @@ std::string StoredZlib(const std::string& data)
     Put<std::uint16_t>(out, static_cast<std::uint16_t>(data.size()));
     Put<std::uint16_t>(out, static_cast<std::uint16_t>(~data.size()));
     out += data;
-    Put<std::uint32_t>(out, 0);   // the Adler-32, which the reader does not check
+    std::uint32_t a = 1, b = 0;
+    for (unsigned char ch : data) {
+        a = (a + ch) % 65521u;
+        b = (b + a) % 65521u;
+    }
+    const auto adler = (b << 16) | a;
+    for (int shift = 24; shift >= 0; shift -= 8)
+        out.push_back(static_cast<char>(adler >> shift));
     return out;
 }
 void WritePak(const std::filesystem::path& path, const std::string& folder, const std::vector<PakFile>& files)
@@ -704,6 +711,14 @@ void TestPakCompatibility()
     CHECK(!pak::Inflate(reinterpret_cast<const char*>(packed), sizeof(packed), out, plain.size() - 1));   // past the limit
     out.clear();
     CHECK(!pak::Inflate(reinterpret_cast<const char*>(packed), 40, out, plain.size()));                   // cut short
+    CHECK(out.empty());
+    auto badChecksum = std::string(reinterpret_cast<const char*>(packed), sizeof(packed));
+    badChecksum.back() ^= 1;
+    CHECK(!pak::Inflate(badChecksum.data(), badChecksum.size(), out, plain.size()));
+    CHECK(out.empty());
+    out = {'x'};
+    CHECK(pak::Inflate(reinterpret_cast<const char*>(packed), sizeof(packed), out, plain.size() + 1));
+    CHECK(out.size() == plain.size() + 1 && out.front() == 'x');
 
     const auto names = [](std::initializer_list<const char*> list) {
         std::string table("\xC1\x83\x2A\x9E", 4);
@@ -743,6 +758,13 @@ void TestPakCompatibility()
     const auto parent = game.Read("fsd/content/a/bp_parent.uasset");
     CHECK(std::string(parent.begin(), parent.end()) == withFn);
     CHECK(game.Read("fsd/content/a/missing.uasset").empty());
+    const auto collisionPak = temp / "case-collision.pak";
+    WritePak(collisionPak, "FSD/Content/A/", {
+        {"BP_Case.uasset", "one"}, {"bp_case.uasset", "two"}});
+    pak::Reader collision(collisionPak);
+    CHECK(collision.Ok());
+    CHECK(collision.Files().contains("fsd/content/a/bp_case.uasset"));
+    CHECK(collision.Read("fsd/content/a/bp_case.uasset").empty());
 
     const auto analyse = [&](const char* name, const char* assertLine) {
         const fs::path report = temp / name;

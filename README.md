@@ -565,5 +565,11 @@ the cache rather than weaken its identity. Fingerprints are checked before
 and after analysis; evidence from a changed archive is discarded. Parser
 version changes, PAK replacements and invalid cache files cause a fresh scan. Partial
 script scans are not cached as complete. Each cache file is limited to 24 MiB;
-old cache files are pruned toward 128 MiB total after successful writes. Cache
-IO failures are nonfatal; the directory can be deleted when the reporter is idle.
+old cache files are pruned toward 128 MiB total on analysis and after
+successful writes; abandoned temporary files are removed after 24 hours.
+Cache IO failures are nonfatal; the directory can be deleted when idle.
+
+The static scanner treats case-colliding PAK entries as unreadable and rejects
+invalid index ranges and zlib checksums. Reported assignment candidates are
+ordered by qualified class matches before short-name matches; they are not
+probabilities or a determination of runtime causation.

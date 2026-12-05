@@ -8,6 +8,7 @@
 #include "FunctionScript.h"
 #include "AnalysisCache.h"
 #include <iomanip>
+#include <tuple>
 
 #include <algorithm>
 #include <cctype>
@@ -469,6 +470,7 @@ std::string AnalyzeStaticSymbols(const std::string& report, const fs::path& game
                 uncachedPaks = 0, changedPaks = 0;
     std::uint64_t fingerprintIO = cache::kMaxFingerprintIO;
     const auto cacheDirectory = gameExe.parent_path() / "bpcrash-analysis-cache";
+    try { cache::Prune(cacheDirectory, {}); } catch (const std::exception&) {}
     const auto ownerCorrelation = [&](const std::string& owner) -> std::string {
         const auto qualified = symbols::Folded(owner);
         const auto shortName = qualified.substr(qualified.find_last_of('.') + 1);
@@ -483,15 +485,26 @@ std::string AnalyzeStaticSymbols(const std::string& report, const fs::path& game
                 return "short_class_name_only";
         return {};
     };
-    const auto collect = [&](const cache::Assignment& assignment, const fs::path& path,
-                             const std::string& key, bool isMerged) {
+    const auto betterWrite = [](const RelatedWrite& x, const RelatedWrite& y) {
+        const bool xQualified = x.correlation == "qualified_class", yQualified = y.correlation == "qualified_class";
+        if (xQualified != yQualified) return xQualified;
+        return std::tie(x.package, x.function, x.property, x.owner, x.memoryOffset, x.pak) <
+               std::tie(y.package, y.function, y.property, y.owner, y.memoryOffset, y.pak);
+    };
+    const auto retainWrite = [&](std::vector<RelatedWrite>& destination, RelatedWrite value) {
+        const auto at = std::lower_bound(destination.begin(), destination.end(), value, betterWrite);
+        if (destination.size() == kMaxWritesListed && at == destination.end()) return;
+        destination.insert(at, std::move(value));
+        if (destination.size() > kMaxWritesListed) destination.pop_back();
+    };
+    const auto collect = [&](std::vector<RelatedWrite>& destination, const cache::Assignment& assignment,
+                             const fs::path& path, const std::string& key, bool isMerged) {
         auto correlation = ownerCorrelation(assignment.owner);
         if (correlation.empty()) return;
         ++writeCount;
-        if (writes.size() >= kMaxWritesListed) return;
-        writes.push_back({path, key, assignment.function, assignment.owner, assignment.property,
-                          std::move(correlation), assignment.receiver,
-                          assignment.diskOffset, assignment.memoryOffset, isMerged});
+        retainWrite(destination, {path, key, assignment.function, assignment.owner, assignment.property,
+                    std::move(correlation), assignment.receiver,
+                    assignment.diskOffset, assignment.memoryOffset, isMerged});
     };
     for (const auto& path : paks) {
         if (paksRead >= kMaxPaks || capped) { capped = true; break; }
@@ -504,7 +517,8 @@ std::string AnalyzeStaticSymbols(const std::string& report, const fs::path& game
         if (!reader.Ok()) { ++skipped; continue; }
         std::error_code ec;
         const bool isMerged = fs::equivalent(path, merged, ec) && !ec;
-        const auto hitStart = hits.size(), writeStart = writes.size();
+        const auto hitStart = hits.size();
+        std::vector<RelatedWrite> archiveWrites;
         const auto inspectedStart = inspected, decodedStart = scriptsDecoded;
         const auto writeCountStart = writeCount;
         std::vector<std::string> headers;
@@ -559,7 +573,7 @@ std::string AnalyzeStaticSymbols(const std::string& report, const fs::path& game
                 functionAttempts += entry->scan->functions;
                 scriptsDecoded += entry->scan->functions;
                 writeBytes += entry->scan->workBytes;
-                for (const auto& assignment : entry->scan->writes) collect(assignment, path, key, isMerged);
+                for (const auto& assignment : entry->scan->writes) collect(archiveWrites, assignment, path, key, isMerged);
                 continue;
             }
             const auto workStart = writeBytes;
@@ -624,7 +638,7 @@ std::string AnalyzeStaticSymbols(const std::string& report, const fs::path& game
                     if (property.empty()) continue;
                     cache::Assignment assignment{function.identity, owner, std::move(property),
                         write.destination.receiver, write.diskOffset, write.memoryOffset};
-                    collect(assignment, path, key, isMerged);
+                    collect(archiveWrites, assignment, path, key, isMerged);
                     if (completed.writes.size() < cache::kMaxWrites && cacheable)
                         completed.writes.push_back(std::move(assignment));
                     else {
@@ -649,12 +663,14 @@ std::string AnalyzeStaticSymbols(const std::string& report, const fs::path& game
             for (std::size_t i = hitStart; i < hits.size(); ++i)
                 for (const auto& match : hits[i].matches) --frequencies[match.symbol];
             hits.resize(hitStart);
-            writes.resize(writeStart);
             writeCount = writeCountStart;
             inspected = inspectedStart;
             scriptsUnavailable += scriptsDecoded - decodedStart;
             scriptsDecoded = decodedStart;
-        } else if (archive.Save()) ++savedArchives;
+        } else {
+            for (auto& write : archiveWrites) retainWrite(writes, std::move(write));
+            if (archive.Save()) ++savedArchives;
+        }
     }
     for (auto& hit : hits)
         for (const auto& match : hit.matches)
