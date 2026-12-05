@@ -32,6 +32,7 @@ name pool is enough to catch that.
 #include "../src/loader/BlueprintRefs.h"
 #include "../src/loader/AnalysisCommon.h"
 #include "../src/loader/PakContent.h"
+#include "../src/loader/StaticSymbols.h"
 #include <nlohmann/json.hpp>
 
 using namespace bpc;
@@ -774,7 +775,32 @@ void TestPakCompatibility()
     CHECK(has(orphan, "parent.packages           : 0"));
     CHECK(has(orphan, "verdict                   : parent_package_not_installed"));
 
-    // Neither fatal: no section.
+    // Static name evidence can implicate a separate package absent from the stack.
+    WritePak(paks / "Cosmetics_P.pak", "FSD/Content/Mod/", {
+        { "BP_CustomCosmetics.uasset", names({"BP_GameData_C", "GetVanityCategoryIcon"}), true },
+        { "BP_Common.uasset", names({"BP_GameData_C"}) },
+        { "BP_Substring.uasset", names({"GetVanityCategoryIconExtra"}) } });
+    const std::string reportText =
+        "--- blueprint call stack (2 frames, innermost first) ---\n"
+        "#0  /Game/UI/Slot.Slot_C:SetTypeIcon\n"
+        "#1  /Game/UI/Vanity.Vanity_C:ExecuteUbergraph_Vanity\n"
+        "       local  CallFunc_GetFSDGameData_ReturnValue = BP_GameData_C'BP_GameData_C_123' @0x1234\n"
+        "       local  CallFunc_GetVanityCategoryIcon_ReturnValue = 0x7543c8 <bad>\n";
+    const auto evidence = symbols::FromReport(reportText);
+    CHECK(std::any_of(evidence.begin(), evidence.end(), [](const auto& symbol) {
+        return symbol.name == "GetVanityCategoryIcon" && symbol.relevance == 3;
+    }));
+    CHECK(symbols::Weight(1, 100, 1) > symbols::Weight(1, 100, 90));
+    const auto staticReport = analyse("static.txt", reportText.c_str());
+    CHECK(has(staticReport, "--- static Blueprint symbol evidence"));
+    CHECK(has(staticReport, "analysis.mode             : serialized_name_heuristic"));
+    CHECK(has(staticReport, "symbol_match[1].package : fsd/content/mod/bp_customcosmetics"));
+    CHECK(has(staticReport, "symbol_match[1].name    : GetVanityCategoryIcon"));
+    CHECK(!has(staticReport, "bp_substring"));
+    CHECK(has(staticReport, "verification.causation    : not_established"));
+    CHECK(staticReport.find("--- static Blueprint symbol evidence") ==
+          staticReport.rfind("--- static Blueprint symbol evidence"));
+    // Neither fatal nor Blueprint evidence: no compatibility/static section.
     const std::string plainCrash = analyse("plain.txt", "assert  : Assertion failed: x\n");
     CHECK(!has(plainCrash, "--- blueprint compatibility"));
 }

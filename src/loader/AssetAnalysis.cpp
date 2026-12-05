@@ -4,6 +4,8 @@
 #include "BlueprintRefs.h"
 #include "PakContent.h"
 #include "AnalysisCommon.h"
+#include "StaticSymbols.h"
+#include <iomanip>
 
 #include <algorithm>
 #include <cctype>
@@ -24,6 +26,7 @@ using shared::Lower;
 using shared::PathUtf8;
 using shared::ProjectName;
 constexpr std::string_view kMintfixedMarker = "--- mintfixed mod attribution (bpcrash.exe) ---";
+constexpr std::string_view kSymbolsMarker = "--- static Blueprint symbol evidence (bpcrash.exe) ---";
 constexpr std::string_view kCompatMarker = "--- blueprint compatibility (bpcrash.exe, from the paks) ---";
 constexpr size_t kMaxReportBytes = 16 * 1024 * 1024;
 constexpr size_t kMaxPaths = 48;
@@ -412,6 +415,118 @@ std::vector<std::string> ModsShipping(const mintfixed::Context* context, const s
     return names;
 }
 
+// Scan physical mod PAKs, independently of any mod manager. The optional
+// ledger names only the verified merged PAK's original effective owner.
+std::string AnalyzeStaticSymbols(const std::string& report, const fs::path& gameExe,
+                                 const std::vector<fs::path>& extraPaks,
+                                 const mintfixed::LoadedOwnership& ownership,
+                                 const mintfixed::Context* context) {
+    const auto project = ProjectName(gameExe);
+    if (project.empty()) return {};
+    const auto sought = symbols::FromReport(report);
+    if (sought.empty()) return {};
+    constexpr std::size_t kMaxPackages = 20000, kMaxListed = 15, kMaxPaks = 256;
+    constexpr std::size_t kMaxHeaderBytes = 256 * 1024 * 1024;
+    const symbols::Matcher matcher(sought);
+    const auto merged = shared::ProjectDir(gameExe) / "Content" / "Paks" / "mods_P.pak";
+    auto paks = OtherPaks(gameExe, extraPaks);
+    std::sort(paks.begin(), paks.end());
+    struct Hit {
+        fs::path pak;
+        std::string package;
+        bool merged = false;
+        std::vector<std::size_t> matches;
+        double score = 0;
+    };
+    std::vector<Hit> hits;
+    std::vector<std::size_t> frequencies(sought.size());
+    std::size_t paksRead = 0, attempted = 0, inspected = 0, skipped = 0, bytes = 0;
+    bool capped = false;
+    for (const auto& path : paks) {
+        if (paksRead >= kMaxPaks || capped) { capped = true; break; }
+        ++paksRead;
+        pak::Reader reader(path);
+        if (!reader.Ok()) { ++skipped; continue; }
+        std::error_code ec;
+        const bool isMerged = fs::equivalent(path, merged, ec) && !ec;
+        std::vector<std::string> headers;
+        for (const auto& [file, entry] : reader.Files())
+            if (file.ends_with(".uasset") || file.ends_with(".umap")) headers.push_back(file);
+        std::sort(headers.begin(), headers.end());
+        for (const auto& file : headers) {
+            if (attempted >= kMaxPackages || bytes >= kMaxHeaderBytes) { capped = true; break; }
+            ++attempted;
+            auto data = reader.Read(file);
+            if (data.size() > kMaxHeaderBytes - bytes) { capped = true; break; }
+            bytes += data.size();
+            if (data.size() < 4 || static_cast<unsigned char>(data[0]) != 0xc1 ||
+                static_cast<unsigned char>(data[1]) != 0x83 || static_cast<unsigned char>(data[2]) != 0x2a ||
+                static_cast<unsigned char>(data[3]) != 0x9e) continue;
+            const auto key = shared::PackageKey(file, project);
+            if (key.empty()) continue;
+            ++inspected;
+            auto matches = matcher.Match(data);
+            if (matches.empty()) continue;
+            for (const auto i : matches) ++frequencies[i];
+            hits.push_back({path, key, isMerged, std::move(matches)});
+        }
+    }
+    for (auto& hit : hits)
+        for (const auto i : hit.matches)
+            hit.score += symbols::Weight(sought[i].relevance, inspected, frequencies[i]);
+    std::sort(hits.begin(), hits.end(), [](const Hit& a, const Hit& b) {
+        if (a.score != b.score) return a.score > b.score;
+        if (a.package != b.package) return a.package < b.package;
+        return a.pak < b.pak;
+    });
+    std::ostringstream out;
+    out << "\n" << kSymbolsMarker << "\n";
+    out << "analysis.mode             : serialized_name_heuristic\n";
+    out << "analysis.coverage         : " << (capped ? "capped" : skipped || inspected != attempted ? "partial" : "discovered_paks") << "\n";
+    out << "analysis.paks_attempted   : " << paksRead << " of " << paks.size() << "\n";
+    out << "analysis.paks_unreadable  : " << skipped << "\n";
+    out << "analysis.headers_read     : " << inspected << " of " << attempted << "\n";
+    out << "analysis.header_bytes     : " << bytes << "\n";
+    out << "analysis.ownership        : " << (ownership.valid ? "verified_current_installation" :
+        ownership.stale ? "stale" : ownership.present ? "invalid" : "unavailable") << "\n";
+    if (ownership.present && !ownership.valid)
+        out << "analysis.ownership_error  : " << SafeText(ownership.error) << "\n";
+    for (std::size_t i = 0; i < sought.size(); ++i)
+        out << "symbol[" << i + 1 << "] : " << SafeText(sought[i].name, 128)
+            << " (headers=" << frequencies[i] << "/" << inspected << ")\n";
+    out << "ranked_packages.total     : " << hits.size() << "\n";
+    out << std::fixed << std::setprecision(2);
+    for (std::size_t i = 0; i < hits.size() && i < kMaxListed; ++i) {
+        const auto& hit = hits[i];
+        const auto prefix = "symbol_match[" + std::to_string(i + 1) + "].";
+        out << prefix << "package : " << SafeText(hit.package, 512) << "\n";
+        out << prefix << "pak     : " << SafeText(PathUtf8(hit.pak), 1024) << "\n";
+        out << prefix << "score   : " << hit.score << "\n";
+        for (const auto s : hit.matches)
+            out << prefix << "name    : " << SafeText(sought[s].name, 128) << "\n";
+        if (!hit.merged) continue;
+        if (const auto* owner = ownership.Find(hit.package)) {
+            out << prefix << "ownership : " << owner->status << "\n";
+            if (owner->effectiveModOrder) {
+                const auto& mod = ownership.sourceMods.at(*owner->effectiveModOrder);
+                out << prefix << "mod       : " << SafeText(mod.name) << "\n";
+                out << prefix << "integration_order : " << *owner->effectiveModOrder << "\n";
+            }
+        } else {
+            for (const auto& mod : ModsShipping(context, hit.package, project))
+                out << prefix << "possible_source : " << mod << "\n";
+        }
+    }
+    if (hits.size() > kMaxListed) out << "ranked_packages.omitted   : " << hits.size() - kMaxListed << "\n";
+    out << "verdict                   : " << (hits.empty() ? "no_name_matches_in_inspected_headers" :
+        "potential_static_relationships") << "\n";
+    out << "verification.causation    : not_established\n";
+    out << "          Names alone do not prove imports, calls, property writes, runtime execution or causation.\n"
+           "          Unreadable/unsupported PAKs, limits, native setters and data-only mods can hide relationships.\n"
+           "          Physical PAK discovery is not proof of runtime mounting; snapshot matches describe the current install.\n";
+    return out.str();
+}
+
 /*
 What the paks themselves say about two fatals a version mismatch between mods and the game produces. It needs
 nothing but the game's folder; a mintfixed manifest, when one is there, only adds the mods' names.
@@ -604,6 +719,17 @@ bool AppendTo(const fs::path& report, const fs::path& gameExe,
         try { loaded = mintfixed::Load(gameExe); } catch (const std::exception&) {}
         try { sections += AnalyzePaks(body, gameExe, extraPaks, loaded.present && loaded.valid ? &loaded.context : nullptr); }
         catch (const std::exception&) {}
+    }
+    if (body.find(kSymbolsMarker) == std::string::npos) {
+        try {
+            const auto loaded = mintfixed::Load(gameExe);
+            const auto* context = loaded.valid ? &loaded.context : nullptr;
+            const auto ownership = mintfixed::LoadOwnership(gameExe, context);
+            sections += AnalyzeStaticSymbols(body, gameExe, extraPaks, ownership, context);
+        } catch (const std::exception& e) {
+            sections += "\n" + std::string(kSymbolsMarker) + "\nstatus : analysis_failed\nerror : " +
+                        SafeText(e.what()) + "\n";
+        }
     }
     if (sections.empty()) return false;
     std::ofstream out(report, std::ios::binary | std::ios::app);
