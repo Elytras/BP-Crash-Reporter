@@ -57,6 +57,7 @@ class Walker {
     const package::Tables& tables_;
     std::size_t disk_ = 0, memory_ = 0, expected_;
     Result result_;
+    shared::Deadline deadline_;
     static constexpr std::size_t kMaxExpressions = 200000;
     static constexpr unsigned kMaxDepth = 128;
     static constexpr std::size_t kMaxPathText = 4096, kMaxDecodedPathText = 16 * 1024 * 1024;
@@ -134,6 +135,8 @@ class Walker {
     }
 
     bool Expr(Node& node, unsigned depth, bool context, int allowedEnd = -1) {
+        if ((result_.expressions.size() & 255) == 0 && shared::Expired(deadline_))
+            return Fail("time limit");
         if (depth >= kMaxDepth || result_.expressions.size() >= kMaxExpressions)
             return Fail("expression/depth limit");
         const auto record = result_.expressions.size();
@@ -266,12 +269,14 @@ class Walker {
         return true;
     }
 public:
-    Walker(std::span<const char> bytes, const package::Tables& tables, std::size_t memorySize)
-        : bytes_(bytes), tables_(tables), expected_(memorySize) {}
+    Walker(std::span<const char> bytes, const package::Tables& tables, std::size_t memorySize,
+           shared::Deadline deadline = shared::NoDeadline)
+        : bytes_(bytes), tables_(tables), expected_(memorySize), deadline_(deadline) {}
 
     Result Run() {
         constexpr std::size_t limit = 8 * 1024 * 1024;
-        if (bytes_.size() > limit || expected_ > limit * 8) Fail("script size limit");
+        if (shared::Expired(deadline_)) Fail("time limit");
+        else if (bytes_.size() > limit || expected_ > limit * 8) Fail("script size limit");
         else if (bytes_.empty() && expected_ == 0) result_.complete = true;
         else {
             bool ended = false;
@@ -284,6 +289,7 @@ public:
                 result_.complete = true;
             else if (result_.error.empty()) Fail("missing end-of-script or declared-size mismatch");
         }
+        if (shared::Expired(deadline_)) { Fail("time limit"); result_.complete = false; }
         if (!result_.complete) {
             result_.writes.clear();
             result_.expressions.clear();

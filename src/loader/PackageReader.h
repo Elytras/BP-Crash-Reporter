@@ -4,6 +4,7 @@
 // Unversioned packages are interpreted using the same UE4.27 layout.
 // Unknown versions and inconsistent offsets fail closed.
 #include "ExportPayload.h"
+#include "AnalysisDeadline.h"
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -171,10 +172,12 @@ struct FunctionExport {
 };
 
 inline std::vector<FunctionExport> FindFunctions(const Tables& tables,
-                                                  const std::string& ownPackage) {
+                                                  const std::string& ownPackage,
+                                                  shared::Deadline deadline = shared::NoDeadline) {
     std::vector<FunctionExport> result;
     std::map<std::int32_t, bool> functionClasses;
     for (std::size_t i = 0; i < tables.exports.size(); ++i) {
+        if ((i & 255) == 0 && shared::Expired(deadline)) return {};
         const auto& item = tables.exports[i];
         if (!item.classIndex || !item.outer) continue;
         auto [it, inserted] = functionClasses.try_emplace(item.classIndex, false);
@@ -218,7 +221,9 @@ inline bool ReadRegion(Cursor& c, Region& r) {
 // Only the early summary fields needed for the name/import/export maps are
 // consumed. The declared header size and the nearest following table bound
 // every table read, independently of any serialized export payload offsets.
-inline std::optional<Tables> Parse(const std::vector<char>& bytes) {
+inline std::optional<Tables> Parse(const std::vector<char>& bytes,
+                                   shared::Deadline deadline = shared::NoDeadline) {
+    if (shared::Expired(deadline)) return std::nullopt;
     Cursor c{bytes, 0, bytes.size()};
     std::uint32_t tag = 0, flags = 0;
     std::int32_t legacy = 0, ue3 = 0, version = 0, licensee = 0, customCount = 0, header = 0;
@@ -275,6 +280,7 @@ inline std::optional<Tables> Parse(const std::vector<char>& bytes) {
     if (!nc || !ic || !ec || (!names.count && (imports.count || exports.count))) return std::nullopt;
     tables.names.reserve(static_cast<std::size_t>(names.count));
     for (std::int32_t i = 0; i < names.count; ++i) {
+        if ((i & 255) == 0 && shared::Expired(deadline)) return std::nullopt;
         std::string name;
         // UE4.27 writes a pair of uint16 hashes after every name-map FString.
         if (!nc->FString(name) || name.empty() || !nc->Skip(4)) return std::nullopt;
@@ -282,6 +288,7 @@ inline std::optional<Tables> Parse(const std::vector<char>& bytes) {
     }
     tables.imports.reserve(static_cast<std::size_t>(imports.count));
     for (std::int32_t i = 0; i < imports.count; ++i) {
+        if ((i & 255) == 0 && shared::Expired(deadline)) return std::nullopt;
         Import item;
         if (!ReadName(*ic, item.classPackage, tables) || !ReadName(*ic, item.className, tables) ||
             !ic->Read(item.outer) || !ReadName(*ic, item.objectName, tables) ||
@@ -290,6 +297,7 @@ inline std::optional<Tables> Parse(const std::vector<char>& bytes) {
     }
     tables.exports.reserve(static_cast<std::size_t>(exports.count));
     for (std::int32_t i = 0; i < exports.count; ++i) {
+        if ((i & 255) == 0 && shared::Expired(deadline)) return std::nullopt;
         Export item;
         if (!ec->Read(item.classIndex) || !ec->Read(item.superIndex) || !ec->Read(item.templateIndex) ||
             !ec->Read(item.outer) || !ReadName(*ec, item.objectName, tables) ||

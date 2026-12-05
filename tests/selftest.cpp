@@ -775,8 +775,8 @@ void TestPakCompatibility()
     const auto analyse = [&](const char* name, const char* assertLine) {
         const fs::path report = temp / name;
         { std::ofstream(report) << assertLine; }
-        CHECK(triage::AppendTo(report, exe, {}));
-        CHECK(triage::AppendTo(report, exe, {}));   // a second pass adds nothing
+        CHECK(triage::AppendTo(report, exe, {}, true));
+        CHECK(triage::AppendTo(report, exe, {}, true));   // a second pass adds nothing
         std::ifstream in(report);
         return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
     };
@@ -1052,7 +1052,7 @@ void TestPakCompatibility()
     CHECK(has(staticReport, "symbol_match[1].name    : GetVanityCategoryIcon"));
     CHECK(has(staticReport, "symbol_match[1].evidence: resolved_import"));
     CHECK(has(staticReport, "symbol_match[1].identity: /Game/Data/BP_GameData.BP_GameData_C.GetVanityCategoryIcon"));
-    CHECK(has(staticReport, "name_map_only.packages    : 1"));
+    CHECK(has(staticReport, "name_map_only_headers=1"));
     CHECK(!has(staticReport, "evidence: name_map"));
     CHECK(!has(staticReport, "name    : GetVanityCategoryIconExtra"));
     CHECK(has(staticReport, "verification.causation    : not_established"));
@@ -1231,6 +1231,25 @@ void TestPakCompatibility()
         CHECK(has(full, "write_scan.generated_groups : 8"));
         CHECK(!has(full, "static_write[16].property"));
         CHECK(!has(full, "generated_write[9].property"));
+    }
+    // Static analysis is opt-in. A zero budget is a deterministic deadline test.
+    const auto disabled = temp / "disabled.txt";
+    { std::ofstream(disabled) << reportText; }
+    CHECK(triage::AppendTo(disabled, exe, {}));
+    {
+        std::ifstream in(disabled);
+        const std::string report((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        CHECK(!has(report, "--- static Blueprint symbol evidence"));
+        CHECK(has(report, "--- load triage"));
+    }
+    const auto expired = temp / "expired.txt";
+    { std::ofstream(expired) << reportText; }
+    CHECK(triage::AppendTo(expired, exe, {}, true, std::chrono::milliseconds(0)));
+    {
+        std::ifstream in(expired);
+        const std::string report((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        CHECK(has(report, "analysis.coverage         : capped_time"));
+        CHECK(report.find("--- load triage") < report.find("--- static Blueprint symbol evidence"));
     }
     // Neither fatal nor Blueprint evidence: no compatibility/static section.
     const std::string plainCrash = analyse("plain.txt", "assert  : Assertion failed: x\n");

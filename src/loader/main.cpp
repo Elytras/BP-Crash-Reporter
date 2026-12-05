@@ -112,6 +112,11 @@ namespace
         return {};
     }
 
+    bool StaticAnalysisEnabled(const fs::path& cfg)
+    {
+        return ReadConfig(cfg, "static_analysis") == "1";
+    }
+
     DWORD FindProcess(const std::wstring& name)
     {
         HANDLE snap = ::CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
@@ -202,8 +207,9 @@ int wmain(int argc, wchar_t** argv)
         {
             wchar_t self[MAX_PATH]{};
             ::GetModuleFileNameW(nullptr, self, MAX_PATH);
+            const auto cfg = fs::path(self).parent_path() / "bpcrash.cfg";
             const bool ok = bpc::triage::AppendTo(argv[i + 1], argv[i + 2],
-                                                  ExtraPaks(fs::path(self).parent_path() / "bpcrash.cfg"));
+                                                  ExtraPaks(cfg), StaticAnalysisEnabled(cfg));
             std::printf(ok ? "Triage appended to %ls\n" : "Could not write %ls\n", argv[i + 1]);
             return ok ? 0 : 1;
         }
@@ -249,8 +255,9 @@ int wmain(int argc, wchar_t** argv)
     {
         if (watched && ::WaitForSingleObject(watched, 0) == WAIT_OBJECT_0)
         {
+            const auto cfg = dir / "bpcrash.cfg";
             const fs::path report = bpc::triage::AppendToReport(::GetProcessId(watched), dir, watchedExe,
-                                                                ExtraPaks(dir / "bpcrash.cfg"));
+                                                                ExtraPaks(cfg), StaticAnalysisEnabled(cfg));
             if (!report.empty()) std::printf("Game exited; load triage appended to %ls\n", report.c_str());
             ::CloseHandle(watched);
             watched = nullptr;

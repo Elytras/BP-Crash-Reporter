@@ -90,6 +90,7 @@ namespace bpc::pak
             std::uint32_t buf = 0;
             int cnt = 0;
             bool bad = false;
+            shared::Deadline deadline = shared::NoDeadline;
 
             int Bits(int need)
             {
@@ -160,8 +161,10 @@ namespace bpc::pak
                                                      8193, 12289, 16385, 24577 };
             static const std::uint8_t dext[30] = { 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6,
                                                    7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13 };
+            std::size_t work = 0;
             for (;;)
             {
+                if ((work++ & 1023) == 0 && shared::Expired(s.deadline)) return false;
                 int sym = Decode(s, lit);
                 if (sym < 0) return false;
                 if (sym < 256)
@@ -227,8 +230,10 @@ namespace bpc::pak
         }
     }
 
-    bool Inflate(const char* in, std::size_t size, std::vector<char>& out, std::size_t limit)
+    bool Inflate(const char* in, std::size_t size, std::vector<char>& out, std::size_t limit,
+                 shared::Deadline deadline)
     {
+        if (shared::Expired(deadline)) return false;
         // CM must be deflate, and a preset dictionary is not something a pak block has.
         if (!in || size < 6 || out.size() > limit) return false;
         const auto cmf = static_cast<std::uint8_t>(in[0]), flg = static_cast<std::uint8_t>(in[1]);
@@ -240,8 +245,10 @@ namespace bpc::pak
         std::vector<char> decoded;
         const auto remaining = limit - out.size();
         BitReader s{ reinterpret_cast<const std::uint8_t*>(in) + 2, size - 6 };
+        s.deadline = deadline;
         for (;;)
         {
+            if (shared::Expired(deadline)) return false;
             const int last = s.Bits(1), type = s.Bits(2);
             if (s.bad) return false;
             if (type == 0)
@@ -264,7 +271,9 @@ namespace bpc::pak
         }
         if (s.at != s.n) return false;
         std::uint32_t a = 1, b = 0;
+        std::size_t work = 0;
         for (unsigned char ch : decoded) {
+            if ((work++ & 4095) == 0 && shared::Expired(deadline)) return false;
             a = (a + ch) % 65521u;
             b = (b + a) % 65521u;
         }
@@ -295,9 +304,10 @@ namespace bpc::pak
         return false;
     }
 
-    Reader::Reader(const fs::path& pak) : in_(pak, std::ios::binary)
+    Reader::Reader(const fs::path& pak, shared::Deadline deadline)
+        : in_(pak, std::ios::binary), deadline_(deadline)
     {
-        if (!in_) return;
+        if (!in_ || shared::Expired(deadline_)) return;
         in_.seekg(0, std::ios::end);
         const std::int64_t size = in_.tellg();
         const std::int64_t tailAt = size > 300 ? size - 300 : 0;
@@ -368,6 +378,7 @@ namespace bpc::pak
         std::string folder, name;
         for (std::int32_t d = 0; d < folders; ++d)
         {
+            if ((d & 255) == 0 && shared::Expired(deadline_)) return;
             std::int32_t files = 0;
             if (!ReadFString(fdi, r, folder) || !Get(fdi, r, files) ||
                 files < 0 || files > kMaxIndexEntries - totalFiles) return;
@@ -376,6 +387,7 @@ namespace bpc::pak
             if (folder.size() > kMaxKeyLength - mount.size()) return;
             for (std::int32_t i = 0; i < files; ++i)
             {
+                if ((i & 255) == 0 && shared::Expired(deadline_)) return;
                 std::int32_t entry = 0;
                 if (!ReadFString(fdi, r, name) || name.empty() || !Get(fdi, r, entry)) return;
                 if (name.size() > kMaxKeyLength - mount.size() - folder.size()) return;
@@ -391,13 +403,13 @@ namespace bpc::pak
                 if (!inserted) it->second = -1;
             }
         }
-        ok_ = true;
+        ok_ = !shared::Expired(deadline_);
     }
 
     std::vector<char> Reader::Read(const std::string& file)
     {
         const auto it = files_.find(file);
-        if (!ok_ || it == files_.end() || it->second < 0) return {};
+        if (shared::Expired(deadline_) || !ok_ || it == files_.end() || it->second < 0) return {};
 
         // FPakFile::DecodePakEntry: a flags word, then only the fields that do not fit the flags.
         std::size_t p = static_cast<std::size_t>(it->second);
@@ -444,8 +456,9 @@ namespace bpc::pak
         std::uint64_t from = offset + header;
         for (const auto blockBytes : sizes)
         {
+            if (shared::Expired(deadline_)) return {};
             const std::vector<char> block = ReadAt(in_, static_cast<std::int64_t>(from), blockBytes);
-            if (block.empty() || !Inflate(block.data(), block.size(), out, static_cast<std::size_t>(size))) return {};
+            if (block.empty() || !Inflate(block.data(), block.size(), out, static_cast<std::size_t>(size), deadline_)) return {};
             from += blockBytes;
         }
         return out.size() == size ? out : std::vector<char>{};

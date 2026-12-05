@@ -11,6 +11,7 @@ stored or zlib-compressed. That is the game's own pak for UE 4.25-4.27 and what 
 Anything else (an encrypted entry, Oodle) reads as empty, and the caller reports it as not compared.
 */
 
+#include "AnalysisDeadline.h"
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -26,7 +27,8 @@ namespace bpc::pak
 
     // A zlib stream (RFC 1950 header, RFC 1951 deflate) appended to `out`, which may not grow past `limit`
     // bytes. False for a malformed stream or one that would pass the limit.
-    bool Inflate(const char* in, std::size_t size, std::vector<char>& out, std::size_t limit);
+    bool Inflate(const char* in, std::size_t size, std::vector<char>& out, std::size_t limit,
+                 shared::Deadline deadline = shared::NoDeadline);
 
     // Whether a cooked package's name table holds `name`, any case: a serialized FString, so the int32
     // length (the name's plus its NUL), the characters, then the NUL.
@@ -35,7 +37,7 @@ namespace bpc::pak
     class Reader
     {
     public:
-        explicit Reader(const fs::path& pak);
+        explicit Reader(const fs::path& pak, shared::Deadline deadline = shared::NoDeadline);
 
         bool Ok() const { return ok_; }
 
@@ -49,6 +51,7 @@ namespace bpc::pak
 
     private:
         std::ifstream in_;
+        shared::Deadline deadline_;
         bool ok_ = false;
         std::uint64_t dataEnd_ = 0; // earliest index region; payloads must precede it
         std::unordered_map<std::string, std::int32_t> files_;

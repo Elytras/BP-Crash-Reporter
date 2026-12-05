@@ -33,6 +33,7 @@ class FunctionReader {
     std::span<const char> bytes_;
     const package::Tables& tables_;
     std::size_t at_ = 0;
+    shared::Deadline deadline_;
     bool Skip(std::size_t n) {
         if (n > bytes_.size() - at_) return false;
         at_ += n;
@@ -70,6 +71,7 @@ class FunctionReader {
     }
     bool Tags() {
         for (std::int32_t n = 0; n < package::kMaxRecords; ++n) {
+            if ((n & 255) == 0 && shared::Expired(deadline_)) return false;
             std::string name, type;
             if (!Name(&name)) return false;
             if (name == "none") return true;
@@ -110,17 +112,20 @@ class FunctionReader {
         return false;
     }
 public:
-    FunctionReader(std::span<const char> bytes, const package::Tables& tables)
-        : bytes_(bytes), tables_(tables) {}
+    FunctionReader(std::span<const char> bytes, const package::Tables& tables,
+                   shared::Deadline deadline = shared::NoDeadline)
+        : bytes_(bytes), tables_(tables), deadline_(deadline) {}
 
     std::optional<ScriptView> ReadScript() {
-        if (!tables_.editorFiltered || tables_.unversionedProperties) return std::nullopt;
+        if (shared::Expired(deadline_) || !tables_.editorFiltered || tables_.unversionedProperties) return std::nullopt;
         if (!Tags() || !GuidFlag(true) || !Index()) return std::nullopt;
         std::int32_t children = 0, properties = 0;
         if (!Count(children, 4)) return std::nullopt;
         for (std::int32_t i = 0; i < children; ++i) if (!Index()) return std::nullopt;
         if (!Count(properties, 47)) return std::nullopt;
-        for (std::int32_t i = 0; i < properties; ++i) if (!Property(0)) return std::nullopt;
+        for (std::int32_t i = 0; i < properties; ++i) {
+            if (((i & 255) == 0 && shared::Expired(deadline_)) || !Property(0)) return std::nullopt;
+        }
         std::int32_t mem = 0, stored = 0;
         if (!Read(mem) || !Read(stored) || mem < 0 || stored < 0) return std::nullopt;
         const auto start = at_;
