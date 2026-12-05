@@ -361,6 +361,9 @@ namespace bpc::pak
         std::size_t r = 0;
         std::int32_t folders = 0;
         if (!Get(fdi, r, folders) || folders < 0 || folders > kMaxIndexEntries) return;
+        constexpr std::size_t kMaxKeyLength = 1024, kMaxKeyBytes = 128u * 1024 * 1024;
+        std::size_t keyBytes = 0;
+        if (mount.size() > kMaxKeyLength) return;
         std::int32_t totalFiles = 0;
         std::string folder, name;
         for (std::int32_t d = 0; d < folders; ++d)
@@ -370,10 +373,16 @@ namespace bpc::pak
                 files < 0 || files > kMaxIndexEntries - totalFiles) return;
             totalFiles += files;
             while (!folder.empty() && folder[0] == '/') folder.erase(0, 1);
+            if (folder.size() > kMaxKeyLength - mount.size()) return;
             for (std::int32_t i = 0; i < files; ++i)
             {
                 std::int32_t entry = 0;
                 if (!ReadFString(fdi, r, name) || name.empty() || !Get(fdi, r, entry)) return;
+                if (name.size() > kMaxKeyLength - mount.size() - folder.size()) return;
+                const auto length = mount.size() + folder.size() + name.size();
+                // Charge every attempted key, even collisions, to bound work.
+                if (length > kMaxKeyBytes - keyBytes) return;
+                keyBytes += length;
                 auto key = Lower(mount + folder + name);
                 std::replace(key.begin(), key.end(), '\\', '/');
                 auto [it, inserted] = files_.emplace(std::move(key), entry);

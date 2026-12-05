@@ -46,7 +46,13 @@ inline std::vector<Symbol> FromReport(const std::string& report) {
         if (name.size() < 3 || name.size() > 128) return;
         auto key = Folded(name);
         if (key.starts_with("executeubergraph") || key.starts_with("callfunc_") ||
-            key == "none" || key == "receivepreconstruct" || key == "preconstruct") return;
+            key == "none" || key == "receivepreconstruct" || key == "preconstruct" ||
+            key == "receivetick" || key == "receivebeginplay" || key == "receiveendplay" ||
+            key == "userconstructionscript" || key == "construct" || key == "destruct" ||
+            key == "oninitialized" || key == "tick" || key == "receivehit" ||
+            key == "receiveactorbeginoverlap" || key == "receiveactorendoverlap" ||
+            key == "receivedestroyed" || key == "receiveanydamage" ||
+            key == "receivepointdamage" || key == "receiveradialdamage") return;
         if (const auto it = seen.find(key); it != seen.end()) {
             auto& symbol = result[it->second];
             symbol.relevance = (std::max)(symbol.relevance, relevance);

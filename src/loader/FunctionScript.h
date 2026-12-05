@@ -92,8 +92,8 @@ class FunctionReader {
         if (!Name(&type) || !Name() || !Skip(4 + 4 + 4 + 8 + 2) ||
             !Name() || !Skip(1)) return false;
         constexpr std::string_view plain[] = {
-            "Int8Property", "Int16Property", "intproperty", "Int64Property",
-            "UInt16Property", "UInt32Property", "UInt64Property", "floatproperty",
+            "int8property", "int16property", "intproperty", "int64property",
+            "uint16property", "uint32property", "uint64property", "floatproperty",
             "doubleproperty", "strproperty", "nameproperty", "textproperty"};
         constexpr std::string_view oneIndex[] = {
             "objectproperty", "weakobjectproperty", "lazyobjectproperty", "softobjectproperty",
