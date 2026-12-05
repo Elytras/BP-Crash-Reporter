@@ -568,22 +568,10 @@ mappings are included in the static report without top-N display caps.
 Existing package, function, byte and parser work limits still apply;
 coverage counters indicate incomplete scans. Large reports are possible.
 
-### Persistent static analysis cache
-
-The post-exit loader stores parsed resource tables and completed, bounded
-assignment scans per physical PAK in `Binaries/Win64/bpcrash-analysis-cache/`
-(or the directory beside the configured game executable). It recomputes
-crash-specific rankings and ownership on every report. Cache fingerprints
-include canonical PAK path, size, native modification time and a full-file
-64-bit content hash (change detection, not cryptographic authentication).
-PAKs over 1 GiB or beyond the 4 GiB per-report fingerprint IO budget bypass
-the cache rather than weaken its identity. Fingerprints are checked before
-and after analysis; evidence from a changed archive is discarded. Parser
-version changes, PAK replacements and invalid cache files cause a fresh scan. Partial
-script scans are not cached as complete. Each cache file is limited to 24 MiB;
-old cache files are pruned toward 128 MiB total on analysis and after
-successful writes; abandoned temporary files are removed after 24 hours.
-Cache IO failures are nonfatal; the directory can be deleted when idle.
+The static analysis is uncached. Each scan reads the relevant entries from
+the current physical PAKs and checks file size and modification time before
+and after reading. A changed archive's evidence is discarded separately from
+parse failures; this metadata check is not content authentication.
 
 The static scanner treats case-colliding PAK entries as unreadable and rejects
 invalid index ranges and zlib checksums. Reported assignment candidates are
@@ -595,5 +583,7 @@ compares the function identity, reported runtime script size and opcode before
 showing a candidate disk offset. This does not verify which copy was actually
 loaded. Each mapping also reports the verified merged-package ownership when
 available, otherwise it identifies unresolved ownership or a physical PAK copy.
-Vanilla-only frames are not mapped by this mod scan; cached assignment
-summaries are bypassed for these exact frame packages to recover boundaries.
+Vanilla-only frames are not mapped by this mod scan. Exact frame packages
+are inspected before general symbol candidates, under independent package,
+function and byte budgets. `frame_map.coverage` and its counters describe
+incomplete scans separately from a zero-match result.
