@@ -258,13 +258,26 @@ inline bool CacheName(const fs::path& p) {
 }
 // Prune only our own regular cache files, never other reporter files.
 inline void Prune(const fs::path& directory, const fs::path& keep) {
+    std::error_code dirError;
+    if (!fs::is_directory(fs::symlink_status(directory, dirError)) || dirError) return;
     struct File { fs::path path; std::uintmax_t size; fs::file_time_type time; };
     std::vector<File> files;
     std::uintmax_t total = 0;
     std::error_code ec;
     for (fs::directory_iterator it(directory, ec), end; !ec && it != end; it.increment(ec)) {
         const auto p = it->path();
-        if (!CacheName(p) || !fs::is_regular_file(it->symlink_status(ec)) || ec) { ec.clear(); continue; }
+        if (!fs::is_regular_file(it->symlink_status(ec)) || ec) { ec.clear(); continue; }
+        if (!CacheName(p)) {
+            const auto name = shared::PathUtf8(p.filename());
+            const auto marker = name.find(".tmp-");
+            if (marker == 24 && CacheName(fs::u8path(name.substr(0, marker)))) {
+                const auto time = fs::last_write_time(p, ec);
+                if (!ec && time < fs::file_time_type::clock::now() - std::chrono::hours(24))
+                    fs::remove(p, ec);
+                ec.clear();
+            }
+            continue;
+        }
         const auto size = fs::file_size(p, ec);
         if (ec) { ec.clear(); continue; }
         const auto time = fs::last_write_time(p, ec);
