@@ -761,6 +761,9 @@ void TestPakCompatibility()
     const auto collisionPak = temp / "case-collision.pak";
     WritePak(collisionPak, "FSD/Content/A/", {
         {"BP_Case.uasset", "one"}, {"bp_case.uasset", "two"}});
+    const auto longPathPak = temp / "long-path.pak";
+    WritePak(longPathPak, "FSD/Content/A/", {{std::string(1024, 'x') + ".uasset", "one"}});
+    CHECK(!pak::Reader(longPathPak).Ok());
     pak::Reader collision(collisionPak);
     CHECK(collision.Ok());
     CHECK(collision.Files().contains("fsd/content/a/bp_case.uasset"));
@@ -1018,6 +1021,12 @@ void TestPakCompatibility()
     CHECK(symbols::Weight(1, 100, 1) > symbols::Weight(1, 100, 90));
     CHECK(symbols::FrameRelevance(1) > symbols::FrameRelevance(3));
     CHECK(symbols::FrameRelevance(3) > symbols::FrameRelevance(8));
+    const auto generic = symbols::FromReport(
+        "--- blueprint call stack (3 frames) ---\n"
+        "#0 /Game/A/BP_A.BP_A_C:ReceiveTick\n"
+        "#1 /Game/A/BP_A.BP_A_C:ReceiveBeginPlay\n"
+        "#2 /Game/A/BP_A.BP_A_C:UserConstructionScript\n");
+    CHECK(generic.size() == 1 && generic[0].name == "BP_A_C");
     if (tables) {
         const auto matched = [&](const char* owner) {
             const auto query = symbols::FromReport(std::string("--- blueprint call stack (1 frame) ---\n#0  ") +
@@ -1371,6 +1380,23 @@ void TestStaticBytecode()
     payload.pop_back();
     tables.names[0] = "none";
     CHECK(bytecode::FunctionReader(span(payload), tables).ReadScript());
+    // A real FProperty descriptor with a mixed-case name-map entry.
+    // Name() folds type names before dispatch; all six integer variants must work.
+    for (const auto* type : {"Int8Property", "Int16Property", "Int64Property",
+                             "UInt16Property", "UInt32Property", "UInt64Property"}) {
+        tables.names.push_back(type);
+        std::string property;
+        Put<std::int32_t>(property, static_cast<std::int32_t>(tables.names.size() - 1));
+        Put<std::int32_t>(property, 0); // type FName
+        Put<std::int32_t>(property, 2); Put<std::int32_t>(property, 0); // name
+        property.append(4 + 4 + 4 + 8 + 2, '\0');
+        property.append(8 + 1, '\0'); // rep-notify FName and condition
+        auto withProperty = payload;
+        withProperty[20] = 1; // property count, little endian
+        withProperty.insert(24, property);
+        CHECK(bytecode::FunctionReader(span(withProperty), tables).ReadScript());
+        tables.names.pop_back();
+    }
     tables.unversionedProperties = true;
     CHECK(!bytecode::FunctionReader(span(payload), tables).ReadScript());
     tables.names[1] = std::string(4097, 'X');
