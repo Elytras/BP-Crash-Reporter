@@ -560,10 +560,11 @@ in the same physical PAK, package, function, declaring field and receiver
 category are grouped with their occurrence count and earliest offset. Explicit
 context writes rank ahead of default-object and current-object writes; within
 those tiers qualified class correlations and crash proximity rank first.
-Generated writes have their own bounded display quota. Package and mod lists
-are capped at ten, generated packages at five, evidence per package at three,
-and write groups at twelve non-generated/unresolved and six generated. Omitted
-counts describe the display limit, not a missing decode.
+Generated writes have their own list. All discovered mod ranks, package
+matches, symbol evidence, grouped assignments and candidate instruction
+mappings are included in the static report without top-N display caps.
+Existing package, function, byte and parser work limits still apply;
+coverage counters indicate incomplete scans. Large reports are possible.
 
 ### Persistent static analysis cache
 
