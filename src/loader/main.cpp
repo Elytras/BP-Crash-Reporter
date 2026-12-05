@@ -60,15 +60,19 @@ namespace
         return in.read(have.data(), size) && std::memcmp(have.data(), data, size) == 0;
     }
 
+    // How staging went. Stale means the live copy is an older build we could not replace, so the
+    // watch loop stages again before its next injection.
+    enum class Staged { Fresh, Stale, Failed };
+
     // The live copy differs from this build but could not be replaced (a running game holds it):
     // keep injecting it, but say so.
-    bool KeepStaleLive(const fs::path& live)
+    Staged KeepStaleLive(const fs::path& live)
     {
-        if (!fs::exists(live)) return false;
+        if (!fs::exists(live)) return Staged::Failed;
         std::printf("Warning: could not update %ls (a running game probably has it loaded), so the "
-                    "old build stays injected. Close the game and restart the loader to update it.\n",
+                    "old build is injected for now. Close the game; the next launch gets the new build.\n",
                     live.c_str());
-        return true;
+        return Staged::Stale;
     }
 
     /*
@@ -84,7 +88,7 @@ namespace
     exist as a file, and it goes beside the exe rather than in %TEMP% so that the crash reports,
     which land next to the DLL, appear where you launched from.
     */
-    bool StageLiveDll(const fs::path& src, const fs::path& live)
+    Staged StageLiveDll(const fs::path& src, const fs::path& live)
     {
         std::error_code ec;
 
@@ -98,23 +102,23 @@ namespace
             {
                 // Same bytes means same build, so leave it alone; a re-run then works while it is loaded.
                 // Size alone is not enough: PE files are padded, so a small fix often keeps the size.
-                if (SameBytes(live, data, size)) return true;
+                if (SameBytes(live, data, size)) return Staged::Fresh;
                 std::ofstream out(live, std::ios::binary | std::ios::trunc);
-                if (out) { out.write(static_cast<const char*>(data), size); return true; }
+                if (out) { out.write(static_cast<const char*>(data), size); return Staged::Fresh; }
                 return KeepStaleLive(live);
             }
         }
 
         // No embedded payload: stage from the loose DLL beside us.
-        if (!fs::exists(src)) return fs::exists(live);
+        if (!fs::exists(src)) return fs::exists(live) ? Staged::Fresh : Staged::Failed;
         std::string bytes;
         {
             std::ifstream in(src, std::ios::binary);
             bytes.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
         }
-        if (SameBytes(live, bytes.data(), bytes.size())) return true;
+        if (SameBytes(live, bytes.data(), bytes.size())) return Staged::Fresh;
         fs::copy_file(src, live, fs::copy_options::overwrite_existing, ec);
-        return !ec || KeepStaleLive(live);
+        return !ec ? Staged::Fresh : KeepStaleLive(live);
     }
 
     std::string Trim(std::string s)
@@ -252,7 +256,8 @@ int wmain(int argc, wchar_t** argv)
         std::printf("No target. Put `process = YourGame.exe` in bpcrash.cfg, or pass it as an argument.\n");
         return 1;
     }
-    if (!StageLiveDll(dll, live))
+    Staged staged = StageLiveDll(dll, live);
+    if (staged == Staged::Failed)
     {
         std::printf("Could not place %ls next to the loader.\n", live.c_str());
         return 1;
@@ -304,6 +309,9 @@ int wmain(int argc, wchar_t** argv)
             }
             else
             {
+                // The live copy was stale because an earlier game held it. That game has usually
+                // exited by now, so try once more to put this build in place before injecting.
+                if (staged == Staged::Stale) staged = StageLiveDll(dll, live);
                 std::printf("Found pid %lu, injecting ...\n", pid);
                 const bool ok = Inject(pid, live);
                 std::printf(ok ? "Injected. Reports will be written next to the DLL.\n"
