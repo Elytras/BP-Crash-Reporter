@@ -280,7 +280,9 @@ It reads v10/v11 paks with stored or zlib entries, which covers the game's pak o
 With a Mintfixed `crash_context.json` beside the reporter, each package can also list possible source
 mods. A validated `package_ownership.json` annotates the effective source or per-file providers
 (including mixed packages and generated inputs), suppressing only explicitly discarded contributions.
-Without these optional files the physical PAK is the available source evidence.
+A source-index candidate already represented or explicitly discarded by the ledger
+is not repeated in the package-level list; other candidates are shown as additional
+sources. Without these optional files the physical PAK is the available source evidence.
 
 ### bitfix patches
 
