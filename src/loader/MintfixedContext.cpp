@@ -5,6 +5,7 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <optional>
 #include <cstdint>
@@ -31,12 +32,12 @@ constexpr std::size_t kMaxObjectFields = 128;
 // Keep the constraints of the former parser, but delegate JSON lexing,
 // Unicode escapes, string decoding, and number parsing to nlohmann/json.
 // A callback is needed because the library normally accepts duplicate keys.
-Json ParseManifest(const std::string& body) {
+Json ParseManifest(const std::string& body, std::size_t maxObjectFields = kMaxObjectFields) {
     if (body.size() > kMaxJsonBytes || body.find('\0') != std::string::npos)
         throw std::runtime_error("invalid manifest size or raw NUL byte");
 
     std::vector<std::set<std::string>> objectKeys;
-    auto callback = [&objectKeys](int depth, Json::parse_event_t event, Json& parsed) {
+    auto callback = [&objectKeys, maxObjectFields](int depth, Json::parse_event_t event, Json& parsed) {
         if (depth < 0 || depth > static_cast<int>(kMaxDepth))
             throw std::runtime_error("manifest nesting depth exceeds limit");
         switch (event) {
@@ -48,7 +49,7 @@ Json ParseManifest(const std::string& body) {
             auto& seen = objectKeys.back();
             if (!seen.insert(parsed.get<std::string>()).second)
                 throw std::runtime_error("duplicate JSON object key");
-            if (seen.size() > kMaxObjectFields)
+            if (seen.size() > maxObjectFields)
                 throw std::runtime_error("too many JSON object fields");
             break;
         }
@@ -69,15 +70,17 @@ Json ParseManifest(const std::string& body) {
 // Preserve limits even for fields the schema does not currently interpret.
 // This prevents oversized unknown arrays and non-integer JSON numbers from
 // bypassing the checks that the original strict parser enforced.
-void ValidateTree(const Json& value, unsigned depth = 0) {
+void ValidateTree(const Json& value, unsigned depth = 0,
+                  std::size_t maxFields = kMaxObjectFields,
+                  std::size_t maxArray = kMaxPackagesPerPak + 1) {
     if (depth > kMaxDepth) throw std::runtime_error("manifest nesting depth exceeds limit");
     if (value.is_object()) {
-        if (value.size() > kMaxObjectFields) throw std::runtime_error("too many JSON object fields");
-        for (const auto& it : value.items()) ValidateTree(it.value(), depth + 1);
+        if (value.size() > maxFields) throw std::runtime_error("too many JSON object fields");
+        for (const auto& it : value.items()) ValidateTree(it.value(), depth + 1, maxFields, maxArray);
     } else if (value.is_array()) {
-        if (value.size() > kMaxPackagesPerPak + 1)
+        if (value.size() > maxArray)
             throw std::runtime_error("oversized JSON array");
-        for (const auto& element : value) ValidateTree(element, depth + 1);
+        for (const auto& element : value) ValidateTree(element, depth + 1, maxFields, maxArray);
     } else if (value.is_number()) {
         if (!value.is_number_unsigned() &&
             (!value.is_number_integer() || value.get<Json::number_integer_t>() < 0))
@@ -256,6 +259,8 @@ LoadedContext Load(const fs::path& gameExe) {
             mod.archive = ParseArchive(ContainerField(modValue, "archive", false));
             mod.archiveType = StringField(modValue, "archive_type");
             mod.modioReference = OptionalString(modValue, "modio_reference");
+            mod.modioModId = OptionalString(modValue, "modio_mod_id");
+            mod.modioFileId = OptionalString(modValue, "modio_file_id");
             mod.archiveIndex = ParseIndex(ContainerField(modValue, "archive_index", false), totalPackages);
             result.context.installedMods.push_back(std::move(mod));
         }
@@ -268,6 +273,186 @@ LoadedContext Load(const fs::path& gameExe) {
         }
         result.valid = true;
     } catch (const std::exception& e) { result.error = e.what(); }
+    return result;
+}
+
+namespace {
+std::string CheckedText(const Json& object, std::string_view key, std::size_t limit) {
+    auto value = StringField(object, key);
+    if (value.empty() || value.size() > limit ||
+        std::any_of(value.begin(), value.end(), [](unsigned char ch) { return ch < 32 || ch == 127; }))
+        throw std::runtime_error("invalid ownership text: " + std::string(key));
+    return value;
+}
+
+std::string NullableId(const Json& object, std::string_view key) {
+    const auto& value = Field(object, key);
+    if (value.is_null()) return {};
+    auto id = CheckedText(object, key, 64);
+    if (!std::all_of(id.begin(), id.end(), [](unsigned char ch) { return ch >= '0' && ch <= '9'; }))
+        throw std::runtime_error("invalid mod.io identity");
+    return id;
+}
+
+std::string CookedStem(const std::string& file) {
+    for (const std::string_view suffix : {".m.ubulk", ".o.ubulk", ".uptnl", ".uasset", ".umap", ".uexp", ".ubulk"})
+        if (file.ends_with(suffix)) return file.substr(0, file.size() - suffix.size());
+    return {};
+}
+
+bool CanonicalPath(const std::string& path) {
+    if (path.empty() || path.size() > 1024 || path.front() == '/' ||
+        path.find("/content/") == std::string::npos || path.find('\\') != std::string::npos ||
+        path.find(':') != std::string::npos || shared::Lower(path) != path) return false;
+    for (std::size_t at = 0; at < path.size();) {
+        auto end = path.find('/', at);
+        if (end == std::string::npos) end = path.size();
+        const auto part = std::string_view(path).substr(at, end - at);
+        if (part.empty() || part == "." || part == "..") return false;
+        at = end + 1;
+    }
+    return path.back() != '/' &&
+        std::none_of(path.begin(), path.end(), [](unsigned char ch) { return ch < 32 || ch == 127; });
+}
+
+std::uint64_t CandidateOrder(const std::string& key) {
+    std::uint64_t result = 0;
+    const auto parsed = std::from_chars(key.data(), key.data() + key.size(), result);
+    if (parsed.ec != std::errc{} || parsed.ptr != key.data() + key.size() || std::to_string(result) != key)
+        throw std::runtime_error("invalid candidate integration_order");
+    return result;
+}
+
+// Recompute package status from the file records instead of trusting a
+// claimed winning mod. Never assign generated, mixed or ambiguous bytes.
+PackageOwner ParsePackageOwner(const Json& entry, const LoadedOwnership& loaded,
+                               const std::string& package) {
+    const auto& files = ContainerField(entry, "files", false);
+    if (files.empty() || files.size() > 8) throw std::runtime_error("invalid package file count");
+    std::set<std::string> providers;
+    std::optional<std::uint64_t> modOrder;
+    std::size_t headers = 0;
+    bool ambiguous = false;
+    for (const auto& file : files.items()) {
+        if (!CanonicalPath(file.key()) || CookedStem(file.key()) != package)
+            throw std::runtime_error("file does not belong to ownership package");
+        const auto& provider = Field(file.value(), "effective_provider");
+        std::optional<std::uint64_t> winner;
+        std::string kind;
+        if (!provider.is_null()) {
+            kind = StringField(provider, "kind");
+            if (kind == "mod") {
+                winner = UnsignedField(provider, "integration_order");
+                if (!loaded.sourceMods.contains(*winner))
+                    throw std::runtime_error("unknown effective mod");
+                providers.insert("mod:" + std::to_string(*winner));
+                modOrder = winner;
+            } else if (kind == "generated" || kind == "ambiguous") {
+                providers.insert(kind);
+                ambiguous = ambiguous || kind == "ambiguous";
+            } else throw std::runtime_error("unknown effective provider");
+            if (file.key().ends_with(".uasset") || file.key().ends_with(".umap")) ++headers;
+        }
+        const auto& candidates = ContainerField(file.value(), "candidates", false);
+        if (candidates.size() > kMaxMods) throw std::runtime_error("too many file candidates");
+        bool sawWinner = false;
+        for (const auto& candidate : candidates.items()) {
+            const auto order = CandidateOrder(candidate.key());
+            if (!loaded.sourceMods.contains(order) || !candidate.value().is_string())
+                throw std::runtime_error("invalid source candidate");
+            const auto state = candidate.value().get<std::string>();
+            if (state == "won") {
+                if (!winner || *winner != order) throw std::runtime_error("inconsistent file winner");
+                sawWinner = true;
+            } else if (state != "overwritten" && state != "rejected" &&
+                       state != "generated_input" && state != "ambiguous")
+                throw std::runtime_error("unknown candidate status");
+        }
+        if (winner && !sawWinner) throw std::runtime_error("missing winning candidate");
+    }
+    PackageOwner owner;
+    if (providers.empty()) owner.status = "not_installed";
+    else if (ambiguous) owner.status = "unknown";
+    else if (providers.size() > 1) owner.status = "mixed";
+    else if (headers != 1) owner.status = "unknown";
+    else if (*providers.begin() == "generated") owner.status = "generated";
+    else { owner.status = "effective"; owner.effectiveModOrder = modOrder; }
+    if (StringField(entry, "status") != owner.status)
+        throw std::runtime_error("inconsistent package status");
+    const auto& claimed = Field(entry, "effective_mod_order");
+    if (owner.effectiveModOrder) {
+        if (UnsignedValue(claimed, "effective_mod_order") != *owner.effectiveModOrder)
+            throw std::runtime_error("inconsistent package winner");
+    } else if (!claimed.is_null()) throw std::runtime_error("non-effective package claims a winner");
+    return owner;
+}
+} // namespace
+
+LoadedOwnership LoadOwnership(const fs::path& gameExe, const Context* context) {
+    LoadedOwnership result;
+    if (shared::ProjectDir(gameExe).empty()) return result;
+    const auto path = gameExe.parent_path() / "mintfixed-bpcrash" / "package_ownership.json";
+    std::error_code ec;
+    if (!fs::is_regular_file(path, ec)) return result;
+    result.present = true;
+    try {
+        const auto size = fs::file_size(path, ec);
+        if (ec || size > kMaxJsonBytes) throw std::runtime_error("ownership exceeds 64 MiB or cannot be read");
+        std::ifstream in(path, std::ios::binary);
+        if (!in) throw std::runtime_error("cannot read ownership manifest");
+        std::string body(static_cast<std::size_t>(size), '\0');
+        in.read(body.data(), static_cast<std::streamsize>(body.size()));
+        if (!in || in.peek() != std::char_traits<char>::eof())
+            throw std::runtime_error("ownership manifest changed while reading");
+        // Candidate maps may contain more than the legacy context's 128
+        // keys, but remain bounded by the maximum installed mod count.
+        const auto json = ParseManifest(body, kMaxMods + 16);
+        ValidateTree(json, 0, kMaxMods + 16, kMaxTotalPackages);
+        if (UnsignedField(json, "schema_version") != 1 ||
+            StringField(json, "producer") != "mintfixed" ||
+            !BoolField(json, "captured_after_successful_install"))
+            throw std::runtime_error("unsupported ownership schema");
+        (void)UnsignedField(json, "generated_unix_ms");
+        if (!MatchesInstalledPak(ParseArchive(Field(json, "installed_pak")), gameExe)) {
+            result.stale = true;
+            result.error = "installed PAK fingerprint mismatch";
+            return result;
+        }
+        const auto& mods = ContainerField(json, "source_mods", true);
+        if (mods.size() > kMaxMods) throw std::runtime_error("too many ownership source mods");
+        for (const auto& entry : mods) {
+            const auto order = UnsignedField(entry, "integration_order");
+            SourceMod mod{CheckedText(entry, "name", 4096), CheckedText(entry, "provider", 128),
+                          NullableId(entry, "modio_mod_id"), NullableId(entry, "modio_file_id")};
+            if (order >= mods.size() || !result.sourceMods.emplace(order, std::move(mod)).second)
+                throw std::runtime_error("invalid or duplicate source integration_order");
+        }
+        if (context) {
+            if (context->installedMods.size() != result.sourceMods.size())
+                throw std::runtime_error("ownership and crash context mod counts differ");
+            for (const auto& mod : context->installedMods) {
+                const auto it = result.sourceMods.find(mod.integrationOrder);
+                if (it == result.sourceMods.end() || it->second.name != mod.name ||
+                    it->second.provider != mod.provider || it->second.modioModId != mod.modioModId ||
+                    it->second.modioFileId != mod.modioFileId)
+                    throw std::runtime_error("ownership and crash context source tables differ");
+            }
+        }
+        const auto& packages = ContainerField(json, "packages", true);
+        if (packages.size() > kMaxTotalPackages) throw std::runtime_error("too many ownership packages");
+        for (const auto& entry : packages) {
+            auto key = StringField(entry, "package");
+            if (!CanonicalPath(key)) throw std::runtime_error("invalid ownership package path");
+            auto owner = ParsePackageOwner(entry, result, key);
+            if (!result.packages.emplace(std::move(key), std::move(owner)).second)
+                throw std::runtime_error("duplicate ownership package");
+        }
+        result.valid = true;
+    } catch (const std::exception& e) {
+        result.error = e.what();
+        result.sourceMods.clear();
+        result.packages.clear();
+    }
     return result;
 }
 

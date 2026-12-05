@@ -354,6 +354,42 @@ void TestMintfixedContext()
         const auto loaded = mintfixed::Load(exe);
         CHECK(loaded.valid && loaded.context.schemaVersion == 2);
         CHECK(loaded.context.installedMods.size() == 2);
+        // Ownership is optional; the v2 archive index alone still works.
+        const auto ownerPath = bin / "mintfixed-bpcrash" / "package_ownership.json";
+        CHECK(!mintfixed::LoadOwnership(exe, &loaded.context).present);
+        {
+            using nlohmann::json;
+            const std::string key = "fsd/content/test/bp_test";
+            auto ownership = json::parse(R"({"schema_version":1,"producer":"mintfixed","generated_unix_ms":123,"captured_after_successful_install":true,"source_mods":[{"integration_order":0,"name":"Direct PAK","provider":"file","modio_mod_id":null,"modio_file_id":null},{"integration_order":1,"name":"Nested PAK","provider":"modio","modio_mod_id":null,"modio_file_id":null}],"packages":[]})");
+            ownership["installed_pak"] = testFingerprint();
+            ownership["packages"].push_back(json::parse(R"({"package":"fsd/content/test/bp_test","status":"effective","effective_mod_order":0,"files":{"fsd/content/test/bp_test.uasset":{"effective_provider":{"kind":"mod","integration_order":0},"candidates":{"0":"won","1":"overwritten"}}}})"));
+            const auto save = [&]() { std::ofstream out(ownerPath); out << ownership.dump(); };
+            save();
+            const auto valid = mintfixed::LoadOwnership(exe, &loaded.context);
+            CHECK(valid.valid);
+            CHECK(valid.Find(key) && valid.Find(key)->effectiveModOrder == 0);
+            CHECK(mintfixed::LoadOwnership(exe).valid); // independently usable
+            ownership["packages"][0]["effective_mod_order"] = 1;
+            save();
+            CHECK(!mintfixed::LoadOwnership(exe, &loaded.context).valid);
+            ownership["packages"][0]["effective_mod_order"] = 0;
+            ownership["source_mods"][0]["name"] = "Wrong source";
+            save();
+            CHECK(!mintfixed::LoadOwnership(exe, &loaded.context).valid);
+            ownership["source_mods"][0]["name"] = "Direct PAK";
+            ownership["installed_pak"]["byte_size"] = 0;
+            save();
+            CHECK(mintfixed::LoadOwnership(exe).stale);
+            ownership["installed_pak"] = testFingerprint();
+            ownership["packages"][0]["files"][key + ".uasset"]["effective_provider"] = {{"kind", "generated"}};
+            ownership["packages"][0]["files"][key + ".uasset"]["candidates"]["0"] = "generated_input";
+            ownership["packages"][0]["status"] = "generated";
+            ownership["packages"][0]["effective_mod_order"] = nullptr;
+            save();
+            const auto generated = mintfixed::LoadOwnership(exe, &loaded.context);
+            CHECK(generated.valid && generated.Find(key) && !generated.Find(key)->effectiveModOrder);
+            fs::remove(ownerPath);
+        }
         const fs::path report = temp / "crash.txt";
         {
             std::ofstream out(report);
