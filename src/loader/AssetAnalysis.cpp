@@ -874,9 +874,9 @@ std::string AnalyzeStaticSymbols(const std::string& report, const fs::path& game
     }
     // Freeze scan coverage once. Formatting and resolving already collected
     // evidence must not consume the scan deadline or change its result.
-    const bool timedOut = timeExpired();
+    const bool scanTimedOut = timeExpired();
     const bool partialHeaders = skipped || changedPaks || inspected != attempted;
-    const char* headerCoverage = timedOut ? "capped_time" : capped ? "capped" :
+    const char* headerCoverage = scanTimedOut ? "capped_time" : capped ? "capped" :
         partialHeaders ? "partial" : "discovered_paks";
     // A PAK can change between the independent frame and resource passes.
     // Recheck the small set of archives that produced frame mappings.
@@ -961,7 +961,7 @@ std::string AnalyzeStaticSymbols(const std::string& report, const fs::path& game
     std::set<std::uint64_t> evidenceMods;
     for (const auto& [order, packages] : exportsByMod) evidenceMods.insert(order);
     for (const auto& [order, packages] : importsByMod) evidenceMods.insert(order);
-    out << "static_mod_evidence.coverage : " << (timedOut || capped || partialHeaders ?
+    out << "static_mod_evidence.coverage : " << (scanTimedOut || capped || partialHeaders ?
         headerCoverage : "collected_package_evidence") << "\n";
     out << "static_mod_evidence.total : " << evidenceMods.size() << "\n";
     out << "static_mod_evidence.method : qualified_frame_identities_by_kind_not_ranked\n";
@@ -1029,7 +1029,7 @@ std::string AnalyzeStaticSymbols(const std::string& report, const fs::path& game
                     }
                 }
             }
-            out << "possible_source.coverage : " << (timedOut || capped || partialHeaders ? headerCoverage : "source_index_matches") << "\n";
+            out << "possible_source.coverage : " << (scanTimedOut || capped || partialHeaders ? headerCoverage : "source_index_matches") << "\n";
         }
     }
     std::size_t listed = 0, listedGenerated = 0;
@@ -1112,7 +1112,7 @@ std::string AnalyzeStaticSymbols(const std::string& report, const fs::path& game
         out << prefix << "verification  : matching_identity_size_opcode_not_loaded_copy_proof\n";
     }
     out << "write_scan.scope          : functions_in_symbol_or_frame_matching_packages\n";
-    out << "write_scan.coverage       : " << (timedOut ? "capped_time" :
+    out << "write_scan.coverage       : " << (scanTimedOut ? "capped_time" :
         writeCapped || capped ? "capped" :
         writePackagesSkipped || scriptsUnavailable || skipped || changedPaks || inspected != attempted ? "partial" : "inspected_candidates") << "\n";
     out << "write_scan.packages_attempted : " << writePackages << "\n";
@@ -1160,7 +1160,7 @@ std::string AnalyzeStaticSymbols(const std::string& report, const fs::path& game
         "none_found_in_direct_assignments") << "\n";
     out << "          Assignments are grouped by destination/function/PAK; offsets show one example.\n"
            "          Explicit context is prioritized but may resolve to self; no runtime write or corrupt value is proven.\n";
-    out << "analysis.deadline        : " << (timedOut ? "capped_time" : "within_budget") << "\n";
+    out << "analysis.deadline        : " << (scanTimedOut ? "capped_time" : "within_budget") << "\n";
     out << "verification.causation    : not_established\n";
     out << "          Name-map matches are weak; even resolved imports do not prove calls, property writes, execution or causation.\n"
            "          Unreadable/unsupported PAKs, limits, native or Lua setters, by-ref struct/array operations,\n"
