@@ -523,7 +523,9 @@ references and clearly labelled invalid return-value locals against decoded
 UE4.27 package name maps, imports and exports. It follows bounded resource
 outer chains to report resolved imported identities, distinguishes definitions
 from imports, and gives generic name-map matches lower weight. Symbol rarity
-is measured across successfully inspected package copies. Unknown package
+is measured across successfully inspected package copies. The innermost two
+frames receive the highest relevance, the next two medium relevance, and
+later inspected frames lower relevance. Unknown package
 layouts, malformed tables, unsupported entries and scan limits are reported.
 
 Imports and name matches alone do not establish calls, property writes,
@@ -534,7 +536,11 @@ An optional `package_ownership.json` (see
 [the proposed contract](https://github.com/Wasserkleber/mintfixed/pull/19))
 maps packages in the current merged PAK to their original effective mod when
 the fingerprint and source table validate. Generated, mixed and ambiguous
-packages do not get a single owner. The reporter still analyzes physical PAKs
+packages do not get a single owner. The static mod ranking aggregates only
+verified effective owners, using the strongest match per crash symbol across
+all of a mod's matching packages rather than rewarding repeated imports.
+Generated package evidence is listed separately; mixed or unresolved copies
+remain package-level evidence. The reporter still analyzes physical PAKs
 without Mintfixed or either manifest. Neither runtime hooks nor dependencies
 are changed.
 
@@ -549,8 +555,15 @@ bounded operand reads, separate disk/runtime offsets and conservative direct
 assignment evidence. The cooked tagged-function envelope reader rejects
 unsupported layouts. The post-exit report now lists bounded class-related assignment evidence
 from symbol-matching mod packages, separately from import/name rankings.
-It does not infer a runtime receiver or causal property value. Real cooked
-Blueprint fixtures and full integration tests are still required.
+It does not infer a runtime receiver or causal property value. Repeated writes
+in the same physical PAK, package, function, declaring field and receiver
+category are grouped with their occurrence count and earliest offset. Explicit
+context writes rank ahead of default-object and current-object writes; within
+those tiers qualified class correlations and crash proximity rank first.
+Generated writes have their own bounded display quota. Package and mod lists
+are capped at ten, generated packages at five, evidence per package at three,
+and write groups at twelve non-generated/unresolved and six generated. Omitted
+counts describe the display limit, not a missing decode.
 
 ### Persistent static analysis cache
 
@@ -571,11 +584,13 @@ Cache IO failures are nonfatal; the directory can be deleted when idle.
 
 The static scanner treats case-colliding PAK entries as unreadable and rejects
 invalid index ranges and zlib checksums. Reported assignment candidates are
-ordered by qualified class matches before short-name matches; they are not
-probabilities or a determination of runtime causation.
+heuristic static relationships, not probabilities or a determination of runtime
+causation.
 
 For exact stack-frame packages in the inspected mod PAKs, the decoder also
 compares the function identity, reported runtime script size and opcode before
 showing a candidate disk offset. This does not verify which copy was actually
-loaded. Vanilla-only frames are not mapped by this mod scan; cached assignment
+loaded. Each mapping also reports the verified merged-package ownership when
+available, otherwise it identifies unresolved ownership or a physical PAK copy.
+Vanilla-only frames are not mapped by this mod scan; cached assignment
 summaries are bypassed for these exact frame packages to recover boundaries.
