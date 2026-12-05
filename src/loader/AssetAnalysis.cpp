@@ -477,7 +477,7 @@ std::string AnalyzeStaticSymbols(const std::string& report, const fs::path& game
     for (auto& hit : hits)
         for (const auto& match : hit.matches)
             hit.score += symbols::Weight(sought[match.symbol].relevance, inspected, frequencies[match.symbol]) *
-                         (match.type == "ambiguous" ? 1.0 : symbols::Strength(match.kind));
+                         symbols::Strength(match);
     std::sort(hits.begin(), hits.end(), [](const Hit& a, const Hit& b) {
         if (a.score != b.score) return a.score > b.score;
         if (a.package != b.package) return a.package < b.package;
@@ -510,7 +510,11 @@ std::string AnalyzeStaticSymbols(const std::string& report, const fs::path& game
         for (const auto& match : hit.matches) {
             out << prefix << "name    : " << SafeText(sought[match.symbol].name, 128) << "\n";
             out << prefix << "evidence: " << symbols::Label(match.kind) << "\n";
-            if (!match.identity.empty()) out << prefix << "identity: " << SafeText(match.identity, 512) << "\n";
+            if (!match.identity.empty()) {
+                out << prefix << "identity: " << SafeText(match.identity, 512) << "\n";
+                out << prefix << "correlation: " << (match.type == "ambiguous" ? "ambiguous" :
+                    match.qualified ? "qualified_identity" : "short_name_only") << "\n";
+            }
             if (!match.type.empty()) out << prefix << "type    : " << SafeText(match.type, 256) << "\n";
         }
         if (!hit.merged) continue;
