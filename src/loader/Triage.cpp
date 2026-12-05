@@ -19,6 +19,7 @@ namespace bpc::triage
     {
         using shared::Lower;
         using shared::StartsWith;
+        using shared::PathUtf8;
         using shared::ProjectDir;
         using shared::ReadLines;
         using shared::ReadAt;
@@ -222,14 +223,16 @@ namespace bpc::triage
 
         const fs::path projectDir = ProjectDir(gameExe);
         if (projectDir.empty()) return done("the game exe is not in <Project>/Binaries/<Platform>/, so its log is not known");
-        const std::string project = projectDir.filename().string();
-        const fs::path log = projectDir / "Saved" / "Logs" / (project + ".log");
+        // PathUtf8, never path::string(): MSVC's throws on a character the ANSI code page lacks.
+        const std::string project = PathUtf8(projectDir.filename());
+        fs::path log = projectDir / "Saved" / "Logs" / projectDir.filename();
+        log += ".log";
         const auto lines = ReadLines(log);
-        if (lines.empty()) return done(("no log at " + log.string() + " (a -nullrhi / -unattended launch may write none)").c_str());
+        if (lines.empty()) return done(("no log at " + PathUtf8(log) + " (a -nullrhi / -unattended launch may write none)").c_str());
 
         Dump d;
-        if (!LastDump(lines, d)) return done(("the log has no ****DumpDependencies block: " + log.string()).c_str());
-        out += "log     : " + log.string() + "  (last dependency dump at line " + std::to_string(d.line + 1) + ", "
+        if (!LastDump(lines, d)) return done(("the log has no ****DumpDependencies block: " + PathUtf8(log)).c_str());
+        out += "log     : " + PathUtf8(log) + "  (last dependency dump at line " + std::to_string(d.line + 1) + ", "
              + std::to_string(d.after) + " line(s) before the end)\n";
         out += "creating: " + d.exportPath + "\n";
         out += "in file : " + d.linker + "\n";
@@ -269,12 +272,12 @@ namespace bpc::triage
                     if (const auto hit = want.find(file); hit != want.end())
                     {
                         auto& where = found[hit->second];
-                        if (std::find(where.begin(), where.end(), pak.string()) == where.end()) where.push_back(pak.string());
+                        if (std::find(where.begin(), where.end(), PathUtf8(pak)) == where.end()) where.push_back(PathUtf8(pak));
                     }
             }
         }
 
-        out += "paks    : (searched " + (projectDir / "Content" / "Paks").string() + ", " + (projectDir / "Mods").string()
+        out += "paks    : (searched " + PathUtf8(projectDir / "Content" / "Paks") + ", " + PathUtf8(projectDir / "Mods")
              + (extraPaks.empty() ? "" : " and the cfg's `paks`") + ")\n";
         for (const auto& pkg : packages)
         {
@@ -321,7 +324,11 @@ namespace bpc::triage
         if (!alreadyTriaged) {
             std::ofstream out(report, std::ios::binary | std::ios::app);
             if (!out) return false;
-            out << Run(message, gameExe, extraPaks);
+            // Nothing up to wmain catches, and a throw here would end the watch loop.
+            std::string text;
+            try { text = Run(message, gameExe, extraPaks); }
+            catch (const std::exception& e) { text = std::string(kLoadMarker) + "\nno verdict: triage failed: " + e.what() + "\n\n"; }
+            out << text;
             out.flush();
             if (!out) return false;
         }
