@@ -291,6 +291,7 @@ public:
             if (!stamp_) return;
             target_ = directory / ("bpc-" + Hex(Hash({stamp_->path.data(), stamp_->path.size()})) + ".bin");
             std::error_code ec;
+            if (!fs::is_directory(fs::symlink_status(directory_, ec)) || ec) return;
             if (!fs::is_regular_file(fs::symlink_status(target_, ec)) || ec) return;
             const auto size = fs::file_size(target_, ec);
             if (ec || size < 8 || size > kMaxFile) return;

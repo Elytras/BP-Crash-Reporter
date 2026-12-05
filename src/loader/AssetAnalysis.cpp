@@ -489,11 +489,13 @@ std::string AnalyzeStaticSymbols(const std::string& report, const fs::path& game
     for (const auto& path : paks) {
         if (paksRead >= kMaxPaks || capped) { capped = true; break; }
         ++paksRead;
+        // Capture the fingerprint before opening the PAK reader, not after.
+        // Save rechecks it so a replaced archive cannot seed the cache.
+        cache::Archive archive(cacheDirectory, path);
         pak::Reader reader(path);
         if (!reader.Ok()) { ++skipped; continue; }
         std::error_code ec;
         const bool isMerged = fs::equivalent(path, merged, ec) && !ec;
-        cache::Archive archive(cacheDirectory, path);
         std::vector<std::string> headers;
         for (const auto& [file, entry] : reader.Files())
             if (file.ends_with(".uasset") || file.ends_with(".umap")) headers.push_back(file);
