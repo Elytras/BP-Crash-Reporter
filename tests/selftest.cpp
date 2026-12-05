@@ -829,6 +829,50 @@ void TestPakCompatibility()
         cyclic.imports[1].outer = -2;
         CHECK(cyclic.Identity(-3).empty());
     }
+    if (tables) {
+        // Extend the parsed resource map with the actual Function class and
+        // a function export. No script bytes are inferred from the name.
+        auto functionTables = *tables;
+        const auto addName = [&](const char* name) {
+            functionTables.names.emplace_back(name);
+            return package::Name{static_cast<std::int32_t>(functionTables.names.size() - 1), 0};
+        };
+        const auto corePackage = addName("/Script/CoreUObject");
+        const auto className = addName("Class");
+        const auto functionName = addName("Function");
+        package::Import root;
+        root.objectName = corePackage;
+        functionTables.imports.push_back(root);
+        package::Import type;
+        type.objectName = functionName;
+        type.className = className;
+        type.outer = -static_cast<std::int32_t>(functionTables.imports.size());
+        functionTables.imports.push_back(type);
+        package::Export function;
+        function.classIndex = -static_cast<std::int32_t>(functionTables.imports.size());
+        function.outer = 1;
+        function.objectName = addName("ConfigureCosmetics");
+        function.serialOffset = static_cast<std::int64_t>(functionTables.headerSize + 2);
+        function.serialSize = 3;
+        functionTables.exports.push_back(function);
+        const auto functions = package::FindFunctions(functionTables, "/Game/Mod/BP_CustomCosmetics");
+        CHECK(functions.size() == 1);
+        if (!functions.empty()) {
+            CHECK(functions[0].identity == "/Game/Mod/BP_CustomCosmetics.BP_CustomCosmetics_C.ConfigureCosmetics");
+            CHECK(functions[0].declaringObject == "/Game/Mod/BP_CustomCosmetics.BP_CustomCosmetics_C");
+            auto asset = bytesOf(validPackage);
+            const auto uexp = bytesOf("xxABCtail");
+            auto view = package::FunctionPayload(functionTables, functions[0], asset, std::span<const char>(uexp));
+            CHECK(view && std::string(view->begin(), view->end()) == "ABC");
+            CHECK(!package::FunctionPayload(functionTables, functions[0], asset, std::nullopt));
+            asset.insert(asset.end(), uexp.begin(), uexp.end());
+            view = package::FunctionPayload(functionTables, functions[0], asset, std::nullopt);
+            CHECK(view && std::string(view->begin(), view->end()) == "ABC");
+            CHECK(!package::FunctionPayload(functionTables, functions[0], asset, std::span<const char>(uexp)));
+            functionTables.exports.back().serialOffset = 1;
+            CHECK(!package::FunctionPayload(functionTables, functions[0], asset, std::nullopt));
+        }
+    }
     CHECK(!package::Parse(bytesOf(cooked(true, "GetVanityCategoryIcon", true))));
     CHECK(!package::Parse(bytesOf(validPackage.substr(0, validPackage.size() - 1))));
     auto unsupported = validPackage;

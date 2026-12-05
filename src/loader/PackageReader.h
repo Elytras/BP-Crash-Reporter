@@ -3,11 +3,13 @@
 // summary and resource maps. No property or bytecode deserialization.
 // Unversioned packages are interpreted using the same UE4.27 layout.
 // Unknown versions and inconsistent offsets fail closed.
+#include "ExportPayload.h"
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <optional>
+#include <map>
 #include <string>
 #include <utility>
 #include <vector>
@@ -98,6 +100,7 @@ struct Tables {
     std::vector<std::string> names;
     std::vector<Import> imports;
     std::vector<Export> exports;
+    std::size_t headerSize = 0;
     bool unversioned = false, editorFiltered = false;
 
     bool Valid(Name n) const {
@@ -146,6 +149,50 @@ struct Tables {
     }
 };
 
+// Keep UFunction discovery independent of script deserialization. A function
+// name or a name-map string is not sufficient: its export class must resolve
+// to the actual CoreUObject Function type.
+struct FunctionExport {
+    std::size_t exportIndex = 0; // zero-based in Tables::exports
+    std::string identity;
+    std::string declaringObject;
+};
+
+inline std::vector<FunctionExport> FindFunctions(const Tables& tables,
+                                                  const std::string& ownPackage) {
+    std::vector<FunctionExport> result;
+    std::map<std::int32_t, bool> functionClasses;
+    for (std::size_t i = 0; i < tables.exports.size(); ++i) {
+        const auto& item = tables.exports[i];
+        if (!item.classIndex || !item.outer) continue;
+        auto [it, inserted] = functionClasses.try_emplace(item.classIndex, false);
+        if (inserted) {
+            auto identity = tables.Identity(item.classIndex, ownPackage);
+            for (auto& ch : identity)
+                if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch + ('a' - 'A'));
+            it->second = identity == "/script/coreuobject.function";
+        }
+        if (!it->second) continue;
+        auto owner = tables.Identity(item.outer, ownPackage);
+        auto identity = tables.Identity(static_cast<std::int32_t>(i + 1), ownPackage);
+        if (!identity.empty() && !owner.empty())
+            result.push_back({i, std::move(identity), std::move(owner)});
+    }
+    return result;
+}
+
+// A view into the complete serialized UFunction export, NOT its script
+// bytes. The caller must retain the input buffers, and the walker must
+// decode the UFunction/UStruct envelope before inspecting expressions.
+inline std::optional<std::span<const char>> FunctionPayload(
+    const Tables& tables, const FunctionExport& function,
+    std::span<const char> asset, std::optional<std::span<const char>> sidecar) {
+    if (function.exportIndex >= tables.exports.size()) return std::nullopt;
+    const auto& item = tables.exports[function.exportIndex];
+    if (!item.serialSize) return std::nullopt;
+    return ExportPayload(asset, sidecar, tables.headerSize, item.serialOffset, item.serialSize);
+}
+
 inline bool ReadName(Cursor& c, Name& n, const Tables& t) {
     return c.Read(n.index) && c.Read(n.number) && t.Valid(n);
 }
@@ -173,6 +220,7 @@ inline std::optional<Tables> Parse(const std::vector<char>& bytes) {
     c.end = static_cast<std::size_t>(header);
     std::string folder, localization;
     Tables tables;
+    tables.headerSize = static_cast<std::size_t>(header);
     tables.unversioned = version == 0;
     if (!c.FString(folder) || !c.Read(flags)) return std::nullopt;
     tables.editorFiltered = (flags & 0x80000000u) != 0;
