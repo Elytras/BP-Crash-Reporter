@@ -32,6 +32,9 @@ name pool is enough to catch that.
 #include "../src/loader/BlueprintRefs.h"
 #include "../src/loader/AnalysisCommon.h"
 #include "../src/loader/PakContent.h"
+#include "../src/loader/StaticSymbols.h"
+#include "../src/loader/FunctionPackage.h"
+#include "../src/loader/FunctionScript.h"
 #include <nlohmann/json.hpp>
 
 using namespace bpc;
@@ -354,6 +357,46 @@ void TestMintfixedContext()
         const auto loaded = mintfixed::Load(exe);
         CHECK(loaded.valid && loaded.context.schemaVersion == 2);
         CHECK(loaded.context.installedMods.size() == 2);
+        // Ownership is optional; the v2 archive index alone still works.
+        const auto ownerPath = bin / "mintfixed-bpcrash" / "package_ownership.json";
+        CHECK(!mintfixed::LoadOwnership(exe, &loaded.context).present);
+        {
+            using nlohmann::json;
+            const std::string key = "fsd/content/test/bp_test";
+            auto ownership = json::parse(R"({"schema_version":1,"producer":"mintfixed","generated_unix_ms":123,"captured_after_successful_install":true,"source_mods":[{"integration_order":0,"name":"Direct PAK","provider":"file","modio_mod_id":null,"modio_file_id":null},{"integration_order":1,"name":"Nested PAK","provider":"modio","modio_mod_id":null,"modio_file_id":null}],"packages":[]})");
+            ownership["installed_pak"] = testFingerprint();
+            ownership["packages"].push_back(json::parse(R"({"package":"fsd/content/test/bp_test","status":"effective","effective_mod_order":0,"files":{"fsd/content/test/bp_test.uasset":{"effective_provider":{"kind":"mod","integration_order":0},"candidates":{"0":"won","1":"overwritten"}}}})"));
+            const auto save = [&]() { std::ofstream out(ownerPath); out << ownership.dump(); };
+            save();
+            const auto valid = mintfixed::LoadOwnership(exe, &loaded.context);
+            CHECK(valid.valid);
+            CHECK(valid.Find(key) && valid.Find(key)->effectiveModOrder == 0);
+            CHECK(valid.Find(key) && valid.Find(key)->PossibleSource(0));
+            CHECK(valid.Find(key) && !valid.Find(key)->PossibleSource(1));
+            CHECK(mintfixed::LoadOwnership(exe).valid); // independently usable
+            ownership["packages"][0]["effective_mod_order"] = 1;
+            save();
+            CHECK(!mintfixed::LoadOwnership(exe, &loaded.context).valid);
+            ownership["packages"][0]["effective_mod_order"] = 0;
+            ownership["source_mods"][0]["name"] = "Wrong source";
+            save();
+            CHECK(!mintfixed::LoadOwnership(exe, &loaded.context).valid);
+            ownership["source_mods"][0]["name"] = "Direct PAK";
+            ownership["installed_pak"]["byte_size"] = 0;
+            save();
+            CHECK(mintfixed::LoadOwnership(exe).stale);
+            ownership["installed_pak"] = testFingerprint();
+            ownership["packages"][0]["files"][key + ".uasset"]["effective_provider"] = {{"kind", "generated"}};
+            ownership["packages"][0]["files"][key + ".uasset"]["candidates"]["0"] = "generated_input";
+            ownership["packages"][0]["status"] = "generated";
+            ownership["packages"][0]["effective_mod_order"] = nullptr;
+            save();
+            const auto generated = mintfixed::LoadOwnership(exe, &loaded.context);
+            CHECK(generated.valid && generated.Find(key) && !generated.Find(key)->effectiveModOrder);
+            CHECK(generated.Find(key) && generated.Find(key)->PossibleSource(0));
+            CHECK(generated.Find(key) && !generated.Find(key)->PossibleSource(1));
+            fs::remove(ownerPath);
+        }
         const fs::path report = temp / "crash.txt";
         {
             std::ofstream out(report);
@@ -594,7 +637,14 @@ std::string StoredZlib(const std::string& data)
     Put<std::uint16_t>(out, static_cast<std::uint16_t>(data.size()));
     Put<std::uint16_t>(out, static_cast<std::uint16_t>(~data.size()));
     out += data;
-    Put<std::uint32_t>(out, 0);   // the Adler-32, which the reader does not check
+    std::uint32_t a = 1, b = 0;
+    for (unsigned char ch : data) {
+        a = (a + ch) % 65521u;
+        b = (b + a) % 65521u;
+    }
+    const auto adler = (b << 16) | a;
+    for (int shift = 24; shift >= 0; shift -= 8)
+        out.push_back(static_cast<char>(adler >> shift));
     return out;
 }
 void WritePak(const std::filesystem::path& path, const std::string& folder, const std::vector<PakFile>& files)
@@ -664,6 +714,14 @@ void TestPakCompatibility()
     CHECK(!pak::Inflate(reinterpret_cast<const char*>(packed), sizeof(packed), out, plain.size() - 1));   // past the limit
     out.clear();
     CHECK(!pak::Inflate(reinterpret_cast<const char*>(packed), 40, out, plain.size()));                   // cut short
+    CHECK(out.empty());
+    auto badChecksum = std::string(reinterpret_cast<const char*>(packed), sizeof(packed));
+    badChecksum.back() ^= 1;
+    CHECK(!pak::Inflate(badChecksum.data(), badChecksum.size(), out, plain.size()));
+    CHECK(out.empty());
+    out = {'x'};
+    CHECK(pak::Inflate(reinterpret_cast<const char*>(packed), sizeof(packed), out, plain.size() + 1));
+    CHECK(out.size() == plain.size() + 1 && out.front() == 'x');
 
     const auto names = [](std::initializer_list<const char*> list) {
         std::string table("\xC1\x83\x2A\x9E", 4);
@@ -703,12 +761,22 @@ void TestPakCompatibility()
     const auto parent = game.Read("fsd/content/a/bp_parent.uasset");
     CHECK(std::string(parent.begin(), parent.end()) == withFn);
     CHECK(game.Read("fsd/content/a/missing.uasset").empty());
+    const auto collisionPak = temp / "case-collision.pak";
+    WritePak(collisionPak, "FSD/Content/A/", {
+        {"BP_Case.uasset", "one"}, {"bp_case.uasset", "two"}});
+    const auto longPathPak = temp / "long-path.pak";
+    WritePak(longPathPak, "FSD/Content/A/", {{std::string(1024, 'x') + ".uasset", "one"}});
+    CHECK(!pak::Reader(longPathPak).Ok());
+    pak::Reader collision(collisionPak);
+    CHECK(collision.Ok());
+    CHECK(collision.Files().contains("fsd/content/a/bp_case.uasset"));
+    CHECK(collision.Read("fsd/content/a/bp_case.uasset").empty());
 
     const auto analyse = [&](const char* name, const char* assertLine) {
         const fs::path report = temp / name;
         { std::ofstream(report) << assertLine; }
-        CHECK(triage::AppendTo(report, exe, {}));
-        CHECK(triage::AppendTo(report, exe, {}));   // a second pass adds nothing
+        CHECK(triage::AppendTo(report, exe, {}, true));
+        CHECK(triage::AppendTo(report, exe, {}, true));   // a second pass adds nothing
         std::ifstream in(report);
         return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
     };
@@ -738,7 +806,695 @@ void TestPakCompatibility()
     CHECK(has(orphan, "parent.packages           : 0"));
     CHECK(has(orphan, "verdict                   : parent_package_not_installed"));
 
-    // Neither fatal: no section.
+    // Real-shaped UE4.27 resource maps; the old name-only compatibility
+    // fixtures above intentionally do not constitute valid package summaries.
+    const auto cooked = [](bool importFunction, const std::string& symbol, bool badOuter = false,
+                           bool functionExport = false, std::int64_t payloadSize = 3) {
+        std::vector<std::string> map{
+            "None", "/Script/CoreUObject", "Package", "/Game/Data/BP_GameData",
+            "BlueprintGeneratedClass", "BP_GameData_C", "Function", symbol, "BP_CustomCosmetics_C"
+        };
+        if (functionExport) {
+            map.emplace_back("Class");
+            map.emplace_back("ConfigureCosmetics");
+        }
+        std::string body;
+        const auto i32 = [&](std::int32_t v) { Put<std::int32_t>(body, v); };
+        const auto fn = [&](std::int32_t v) { i32(v); i32(0); };
+        const auto fix = [&](std::size_t at, std::int32_t v) {
+            std::memcpy(body.data() + at, &v, sizeof(v));
+        };
+        Put<std::uint32_t>(body, 0x9e2a83c1u);
+        i32(-7); i32(0); i32(0); i32(0); i32(0);
+        const auto headerAt = body.size(); i32(0);
+        i32(0); // empty folder
+        Put<std::uint32_t>(body, 0x80000000u);
+        i32(static_cast<std::int32_t>(map.size()));
+        const auto namesAt = body.size(); i32(0);
+        i32(0); i32(0); // gatherable text
+        i32(functionExport ? 2 : 1); const auto exportsAt = body.size(); i32(0);
+        const auto baseImports = importFunction ? 3 : 2;
+        i32(baseImports + (functionExport ? 2 : 0));
+        const auto importsAt = body.size(); i32(0);
+        i32(0); i32(0); i32(0); i32(0); i32(0); // depends, soft refs, searchable, thumbnail
+        body.append(64, '\0'); // remaining summary fields not used by this reader
+        fix(namesAt, static_cast<std::int32_t>(body.size()));
+        for (const auto& name : map) {
+            PutFString(body, name);
+            i32(0); // name hashes
+        }
+        fix(importsAt, static_cast<std::int32_t>(body.size()));
+        fn(1); fn(2); i32(0); fn(3); // package
+        fn(1); fn(4); i32(-1); fn(5); // class
+        if (importFunction) { fn(1); fn(6); i32(badOuter ? -99 : -2); fn(7); }
+        if (functionExport) {
+            fn(1); fn(2); i32(0); fn(1);
+            fn(1); fn(9); i32(-baseImports - 1); fn(6);
+        }
+        fix(exportsAt, static_cast<std::int32_t>(body.size()));
+        i32(-2); i32(0); i32(0); i32(0); fn(8); i32(0);
+        Put<std::int64_t>(body, 0); Put<std::int64_t>(body, 0);
+        body.append(60, '\0');
+        if (functionExport) {
+            i32(-baseImports - 2); i32(0); i32(0); i32(1); fn(10); i32(0);
+            Put<std::int64_t>(body, payloadSize);
+            // After this int64 offset, 60 bytes remain in the export map.
+            Put<std::int64_t>(body, static_cast<std::int64_t>(body.size() + 8 + 60 + 2));
+            body.append(60, '\0');
+        }
+        fix(headerAt, static_cast<std::int32_t>(body.size()));
+        return body;
+    };
+    const auto validPackage = cooked(true, "GetVanityCategoryIcon");
+    const auto bytesOf = [](const std::string& data) { return std::vector<char>(data.begin(), data.end()); };
+    const auto tables = package::Parse(bytesOf(validPackage));
+    CHECK(tables && tables->imports.size() == 3 && tables->exports.size() == 1);
+    if (tables) {
+        CHECK(tables->Identity(-3) == "/Game/Data/BP_GameData.BP_GameData_C.GetVanityCategoryIcon");
+        CHECK(tables->Identity(1, "/Game/Mod/BP_CustomCosmetics") ==
+              "/Game/Mod/BP_CustomCosmetics.BP_CustomCosmetics_C");
+        auto cyclic = *tables;
+        cyclic.imports[1].outer = -2;
+        CHECK(cyclic.Identity(-3).empty());
+    }
+    if (tables) {
+        // Extend the parsed resource map with the actual Function class and
+        // a function export. No script bytes are inferred from the name.
+        auto functionTables = *tables;
+        const auto addName = [&](const char* name) {
+            functionTables.names.emplace_back(name);
+            return package::Name{static_cast<std::int32_t>(functionTables.names.size() - 1), 0};
+        };
+        const auto corePackage = addName("/Script/CoreUObject");
+        const auto className = addName("Class");
+        const auto functionName = addName("Function");
+        package::Import root;
+        root.objectName = corePackage;
+        functionTables.imports.push_back(root);
+        package::Import type;
+        type.objectName = functionName;
+        type.className = className;
+        type.outer = -static_cast<std::int32_t>(functionTables.imports.size());
+        functionTables.imports.push_back(type);
+        package::Export function;
+        function.classIndex = -static_cast<std::int32_t>(functionTables.imports.size());
+        function.outer = 1;
+        function.objectName = addName("ConfigureCosmetics");
+        function.serialOffset = static_cast<std::int64_t>(functionTables.headerSize + 2);
+        function.serialSize = 3;
+        functionTables.exports.push_back(function);
+        const auto functions = package::FindFunctions(functionTables, "/Game/Mod/BP_CustomCosmetics");
+        CHECK(functions.size() == 1);
+        if (!functions.empty()) {
+            CHECK(functions[0].identity == "/Game/Mod/BP_CustomCosmetics.BP_CustomCosmetics_C.ConfigureCosmetics");
+            CHECK(functions[0].declaringObject == "/Game/Mod/BP_CustomCosmetics.BP_CustomCosmetics_C");
+            auto asset = bytesOf(validPackage);
+            const auto uexp = bytesOf("xxABCtail");
+            auto view = package::FunctionPayload(functionTables, functions[0], asset, std::span<const char>(uexp));
+            CHECK(view && std::string(view->begin(), view->end()) == "ABC");
+            CHECK(!package::FunctionPayload(functionTables, functions[0], asset, std::nullopt));
+            asset.insert(asset.end(), uexp.begin(), uexp.end());
+            view = package::FunctionPayload(functionTables, functions[0], asset, std::nullopt);
+            CHECK(view && std::string(view->begin(), view->end()) == "ABC");
+            CHECK(!package::FunctionPayload(functionTables, functions[0], asset, std::span<const char>(uexp)));
+            functionTables.exports.back().serialOffset = 1;
+            CHECK(!package::FunctionPayload(functionTables, functions[0], asset, std::nullopt));
+        }
+    }
+    // Exercise the real PAK reader and serialized export table together.
+    // These fixtures are outside the game's scanned PAK directory.
+    {
+        const auto header = cooked(true, "GetVanityCategoryIcon", false, true);
+        const std::string folder = "FSD/Content/Mod/";
+        const std::string file = "fsd/content/mod/bp_test.uasset";
+        const std::string ownPackage = "/Game/Mod/BP_Test";
+        const auto splitPak = temp / "split-fixture.pak";
+        WritePak(splitPak, folder, {{"BP_Test.uasset", header, true}, {"BP_Test.uexp", "xxABCtail", true}});
+        pak::Reader splitReader(splitPak);
+        const auto split = package::LoadFunctions(splitReader, file, ownPackage);
+        CHECK(split.status == package::FunctionPackageStatus::Ready);
+        CHECK(split.functions.size() == 1);
+        auto body = split.Payload(0);
+        CHECK(body && std::string(body->begin(), body->end()) == "ABC");
+        CHECK(!split.Payload(1));
+        const auto inlinePak = temp / "inline-fixture.pak";
+        WritePak(inlinePak, folder, {{"BP_Test.uasset", header + "xxABCtail"}});
+        pak::Reader inlineReader(inlinePak);
+        const auto inlineAsset = package::LoadFunctions(inlineReader, file, ownPackage);
+        body = inlineAsset.Payload(0);
+        CHECK(body && std::string(body->begin(), body->end()) == "ABC");
+        const auto missingPak = temp / "missing-fixture.pak";
+        WritePak(missingPak, folder, {{"BP_Test.uasset", header}});
+        pak::Reader missingReader(missingPak);
+        const auto missing = package::LoadFunctions(missingReader, file, ownPackage);
+        CHECK(!missing.Payload(0)); // cannot borrow the other PAK's sidecar
+        const auto emptyPak = temp / "empty-fixture.pak";
+        WritePak(emptyPak, folder, {{"BP_Test.uasset", header}, {"BP_Test.uexp", ""}});
+        pak::Reader emptyReader(emptyPak);
+        const auto empty = package::LoadFunctions(emptyReader, file, ownPackage);
+        CHECK(empty.status == package::FunctionPackageStatus::UnreadableSidecar);
+        CHECK(!empty.Payload(0));
+    }
+    CHECK(!package::Parse(bytesOf(cooked(true, "GetVanityCategoryIcon", true))));
+    CHECK(!package::Parse(bytesOf(validPackage.substr(0, validPackage.size() - 1))));
+    auto unsupported = validPackage;
+    unsupported[4] = static_cast<char>(-8); // UE5 summary
+    CHECK(!package::Parse(bytesOf(unsupported)));
+    CHECK(!package::Parse(bytesOf(names({"GetVanityCategoryIcon"}))));
+    WritePak(paks / "Cosmetics_P.pak", "FSD/Content/Mod/", {
+        { "BP_CustomCosmetics.uasset", validPackage, true },
+        { "BP_Common.uasset", cooked(false, "UnrelatedName") },
+        { "BP_Substring.uasset", cooked(false, "GetVanityCategoryIconExtra") },
+        { "BP_OnlyName.uasset", cooked(false, "GetVanityCategoryIcon") } });
+    // A real-shaped tagged function export with a direct assignment to a
+    // property declared on the imported BP_GameData_C. Its LHS uses an
+    // instance field path, not a local name or an import-only guess.
+    {
+        std::string script;
+        script.push_back(0x5f); script.push_back(0x01);
+        Put<std::int32_t>(script, 1);
+        Put<std::int32_t>(script, 7); // property name (symbol name-map slot)
+        Put<std::int32_t>(script, 0);
+        Put<std::int32_t>(script, -2); // BP_GameData_C
+        script.push_back(0x2a);
+        const auto repeated = script;
+        script += repeated; // same destination in the same function, different offset
+        // Explicit context: a local receiver expression followed by an
+        // instance property. It must rank ahead of both self assignments.
+        script.push_back(0x5f); script.push_back(0x19);
+        script.push_back(0x00);
+        Put<std::int32_t>(script, 1);
+        Put<std::int32_t>(script, 7);
+        Put<std::int32_t>(script, 0);
+        Put<std::int32_t>(script, -2);
+        Put<std::int32_t>(script, 0); // context skip
+        Put<std::int32_t>(script, 0); // empty result field path
+        Put<std::int32_t>(script, 0); // null result field owner
+        script.append(repeated.substr(1)); // instance field and RHS
+        script.push_back(0x53);
+        std::string payload;
+        for (int i = 0; i < 6; ++i) Put<std::int32_t>(payload, 0);
+        Put<std::int32_t>(payload, 56);
+        Put<std::int32_t>(payload, static_cast<std::int32_t>(script.size()));
+        payload += script;
+        for (int i = 0; i < 3; ++i) Put<std::int32_t>(payload, 0);
+        const auto header = cooked(true, "VanityIcon", false, true,
+                                  static_cast<std::int64_t>(payload.size()));
+        WritePak(paks / "Writes_P.pak", "FSD/Content/Mod/", {
+            {"BP_Writes.uasset", header}, {"BP_Writes.uexp", "xx" + payload}});
+    }
+    const std::string reportText =
+        "--- blueprint call stack (2 frames, innermost first) ---\n"
+        "#0  /Game/UI/Slot.Slot_C:SetTypeIcon\n"
+        "#1  /Game/UI/Vanity.Vanity_C:ExecuteUbergraph_Vanity\n"
+        "       local  CallFunc_GetFSDGameData_ReturnValue = BP_GameData_C'BP_GameData_C_123' @0x1234\n"
+        "       local  CallFunc_GetVanityCategoryIcon_ReturnValue = 0x7543c8 <bad>\n";
+    const auto fatalSymbols = symbols::FromReport(
+        "assert  : Failed to find function NewFn in BP_Child_C /Game/Maps/Example\n");
+    CHECK(std::any_of(fatalSymbols.begin(), fatalSymbols.end(), [](const auto& symbol) {
+        return symbol.name == "NewFn" && symbol.relevance == 3;
+    }));
+    const auto superSymbols = symbols::FromReport(
+        "assert  : Could not find SuperStruct ModManifest_C to create EmmManifest_C\n");
+    CHECK(superSymbols.size() == 2);
+    const auto evidence = symbols::FromReport(reportText);
+    CHECK(std::any_of(evidence.begin(), evidence.end(), [](const auto& symbol) {
+        return symbol.name == "GetVanityCategoryIcon" && symbol.relevance == 3;
+    }));
+    CHECK(symbols::Weight(1, 100, 1) > symbols::Weight(1, 100, 90));
+    CHECK(symbols::FrameRelevance(1) > symbols::FrameRelevance(3));
+    CHECK(symbols::FrameRelevance(3) > symbols::FrameRelevance(8));
+    const auto generic = symbols::FromReport(
+        "--- blueprint call stack (3 frames) ---\n"
+        "#0 /Game/A/BP_A.BP_A_C:ReceiveTick\n"
+        "#1 /Game/A/BP_A.BP_A_C:ReceiveBeginPlay\n"
+        "#2 /Game/A/BP_A.BP_A_C:UserConstructionScript\n");
+    CHECK(generic.size() == 1 && generic[0].name == "BP_A_C");
+    if (tables) {
+        const auto matched = [&](const char* owner) {
+            const auto query = symbols::FromReport(std::string("--- blueprint call stack (1 frame) ---\n#0  ") +
+                owner + ":GetVanityCategoryIcon\n");
+            const symbols::Matcher matcher(query);
+            const auto hits = matcher.MatchTables(*tables, "/Game/Mod/BP_CustomCosmetics");
+            for (const auto& hit : hits)
+                if (query[hit.symbol].name == "GetVanityCategoryIcon") return hit;
+            return symbols::Match{};
+        };
+        const auto exact = matched("/Game/Data/BP_GameData.BP_GameData_C");
+        CHECK(exact.kind == symbols::Kind::Import && exact.qualified);
+        const auto unrelated = matched("/Game/Other/Unrelated.Unrelated_C");
+        CHECK(unrelated.kind == symbols::Kind::NameMap && !unrelated.qualified);
+
+        // Two different qualified frame identities can share a short name.
+        // Preserve both, but do not promote an unrelated same-name resource.
+        auto duplicate = *tables;
+        duplicate.names.emplace_back("/Game/Other/BP_GameData");
+        auto root = duplicate.imports[0];
+        root.objectName = {static_cast<std::int32_t>(duplicate.names.size() - 1), 0};
+        auto owner = duplicate.imports[1]; owner.outer = -4;
+        auto function = duplicate.imports[2]; function.outer = -5;
+        duplicate.imports.push_back(root);
+        duplicate.imports.push_back(owner);
+        duplicate.imports.push_back(function);
+        const auto query = symbols::FromReport(
+            "--- blueprint call stack (2 frames) ---\n"
+            "#0 /Game/Data/BP_GameData.BP_GameData_C:GetVanityCategoryIcon\n"
+            "#1 /Game/Other/BP_GameData.BP_GameData_C:GetVanityCategoryIcon\n");
+        const auto matches = symbols::Matcher(query).MatchTables(duplicate, "/Game/Mod/BP_CustomCosmetics");
+        std::set<std::string> identities;
+        for (const auto& match : matches)
+            if (query[match.symbol].name == "GetVanityCategoryIcon" &&
+                match.qualified && match.kind == symbols::Kind::Import)
+                identities.insert(match.identity);
+        CHECK(identities.size() == 2);
+        CHECK(identities.contains("/Game/Data/BP_GameData.BP_GameData_C.GetVanityCategoryIcon"));
+        CHECK(identities.contains("/Game/Other/BP_GameData.BP_GameData_C.GetVanityCategoryIcon"));
+        // A definition must not disappear merely because a different
+        // qualified class with the same short name is also imported.
+        auto definition = duplicate.exports[0];
+        definition.objectName = duplicate.imports[1].objectName;
+        duplicate.exports.push_back(definition);
+        const auto bothKinds = symbols::Matcher(query).MatchTables(duplicate, "/Game/Other/BP_GameData");
+        CHECK(std::any_of(bothKinds.begin(), bothKinds.end(), [&](const auto& match) {
+            return query[match.symbol].name == "BP_GameData_C" && match.qualified &&
+                match.kind == symbols::Kind::Export;
+        }));
+        CHECK(std::any_of(bothKinds.begin(), bothKinds.end(), [&](const auto& match) {
+            return query[match.symbol].name == "BP_GameData_C" && match.qualified &&
+                match.kind == symbols::Kind::Import;
+        }));
+        const auto weak = symbols::FromReport(reportText);
+        const auto weakMatches = symbols::Matcher(weak).MatchTables(duplicate, "/Game/Mod/BP_CustomCosmetics");
+        CHECK(std::any_of(weakMatches.begin(), weakMatches.end(), [&](const auto& match) {
+            return weak[match.symbol].name == "GetVanityCategoryIcon" && !match.qualified &&
+                match.type == "ambiguous";
+        }));
+    }
+    const auto staticReport = analyse("static.txt", reportText.c_str());
+    CHECK(has(staticReport, "--- static Blueprint symbol evidence"));
+    CHECK(has(staticReport, "analysis.mode             : ue4_27_resource_maps"));
+    CHECK(has(staticReport, "symbol_match[1].package : fsd/content/mod/bp_customcosmetics"));
+    CHECK(has(staticReport, "symbol_match[1].name    : GetVanityCategoryIcon"));
+    CHECK(has(staticReport, "symbol_match[1].evidence: resolved_import"));
+    CHECK(has(staticReport, "symbol_match[1].identity: /Game/Data/BP_GameData.BP_GameData_C.GetVanityCategoryIcon"));
+    CHECK(has(staticReport, "name_map_only_headers=1"));
+    CHECK(!has(staticReport, "evidence: name_map"));
+    CHECK(!has(staticReport, "name    : GetVanityCategoryIconExtra"));
+    CHECK(has(staticReport, "verification.causation    : not_established"));
+    CHECK(has(staticReport, "write_scan.related_writes     : 3"));
+    CHECK(has(staticReport, "write_scan.listed_groups  : 2"));
+    CHECK(has(staticReport, "write_scan.represented_assignments : 3"));
+    CHECK(has(staticReport, "static_write[1].receiver      : explicit_context_unknown_instance"));
+    CHECK(has(staticReport, "static_write[2].receiver      : current_object"));
+    CHECK(has(staticReport, "static_write[2].memory_offset : 0; disk_offset=0; occurrences=2"));
+    CHECK(has(staticReport, "static_mod_evidence.total : 0"));
+    CHECK(has(staticReport, "static_write[1].property_owner: /Game/Data/BP_GameData.BP_GameData_C"));
+    CHECK(has(staticReport, "static_write[1].property      : VanityIcon"));
+    CHECK(has(staticReport, "static_write[1].memory_offset : 22"));
+    CHECK(staticReport.find("--- static Blueprint symbol evidence") ==
+          staticReport.rfind("--- static Blueprint symbol evidence"));
+    // Independent scans of the same input must produce equivalent evidence.
+    const auto warm = analyse("static-repeat.txt", reportText.c_str());
+    const auto evidenceOnly = [](const std::string& report) {
+        const auto start = report.find("--- static Blueprint symbol evidence");
+        if (start == std::string::npos) return std::string{};
+        std::istringstream input(report.substr(start));
+        std::string result, line;
+        while (std::getline(input, line)) {
+            // Another analysis section may follow; it is not part of this test.
+            if (line.starts_with("--- ") && !line.starts_with("--- static Blueprint")) break;
+            result += line + "\n";
+        }
+        return result;
+    };
+    CHECK(!evidenceOnly(staticReport).empty());
+    CHECK(evidenceOnly(warm) == evidenceOnly(staticReport));
+    // A different crash must not inherit the previous crash's class filter.
+    const std::string differentReport =
+        "--- blueprint call stack (1 frame) ---\n"
+        "#0  /Game/Other/Unrelated.Unrelated_C:ConfigureCosmetics\n";
+    const auto different = analyse("static-different.txt", differentReport.c_str());
+    CHECK(has(different, "write_scan.related_writes     : 0"));
+    CHECK(has(different, "write_scan.verdict        : none_found_in_direct_assignments"));
+    CHECK(has(different, "by-ref struct/array operations"));
+    CHECK(has(different, "out-parameters, data assets and DataTable rows"));
+    CHECK(!has(different, "static_write[1].property      : VanityIcon"));
+    const std::string frameReport =
+        "--- blueprint call stack (1 frame) ---\n"
+        "#0  /Game/Mod/BP_Writes.BP_CustomCosmetics_C:ConfigureCosmetics\n"
+        "     offset : 0x0000 / 0x0038   EX_LetObj\n";
+    const auto frames = symbols::FrameInstructions(frameReport);
+    CHECK(frames.size() == 1 && frames[0].offset == 0 && frames[0].scriptSize == 56);
+    const auto mapped = analyse("static-mapped.txt", frameReport.c_str());
+    CHECK(has(mapped, "frame_map.candidate_copies : 1"));
+    CHECK(has(mapped, "frame_map.coverage        : inspected_mod_pak_copies"));
+    CHECK(has(mapped, "frame_map.functions_attempted : 1"));
+    CHECK(has(mapped, "frame_map[1].disk_offset   : 0"));
+    CHECK(has(mapped, "frame_map[1].ownership : physical_pak_only"));
+    CHECK(has(mapped, "frame_map[1].verification  : matching_identity_size_opcode_not_loaded_copy_proof"));
+    auto wrong = frameReport;
+    wrong.replace(wrong.find("EX_LetObj"), 9, "EX_Jump");
+    const auto rejectedMapping = analyse("static-wrong-opcode.txt", wrong.c_str());
+    CHECK(has(rejectedMapping, "frame_map.candidate_copies : 0"));
+    // Real-shaped merged PAK and independent v1 provenance. Only the
+    // header provider receives qualified resource-map evidence, not the
+    // sidecar provider or a generated input.
+    {
+        std::string writeHeader, writePayload;
+        {
+            pak::Reader source(paks / "Writes_P.pak");
+            const auto header = source.Read("fsd/content/mod/bp_writes.uasset");
+            const auto payload = source.Read("fsd/content/mod/bp_writes.uexp");
+            CHECK(!header.empty() && !payload.empty());
+            writeHeader.assign(header.begin(), header.end());
+            writePayload.assign(payload.begin(), payload.end());
+        }
+        fs::remove(paks / "Writes_P.pak");
+        const auto merged = paks / "mods_P.pak";
+        WritePak(merged, "FSD/Content/Mod/", {
+            {"BP_Owned.uasset", validPackage},
+            {"BP_OwnedAgain.uasset", validPackage},
+            {"BP_Mixed.uasset", validPackage}, {"BP_Mixed.uexp", "sidecar"},
+            {"BP_Writes.uasset", writeHeader}, {"BP_Writes.uexp", writePayload}});
+        using nlohmann::json;
+        auto manifest = json::parse(R"({"schema_version":1,"producer":"mintfixed","generated_unix_ms":123,"captured_after_successful_install":true,"source_mods":[{"integration_order":0,"name":"Winning mod","provider":"file","modio_mod_id":null,"modio_file_id":null},{"integration_order":1,"name":"Overwritten mod","provider":"file","modio_mod_id":null,"modio_file_id":null}],"packages":[]})");
+        const auto ms = mintfixed::FileModifiedUnixMs(merged);
+        CHECK(ms.has_value());
+        manifest["installed_pak"] = {{"path", shared::PathUtf8(merged)}, {"exists", true},
+            {"byte_size", fs::file_size(merged)}, {"modified_unix_ms", ms.value_or(0ULL)}};
+        for (const std::string key : {"fsd/content/mod/bp_owned", "fsd/content/mod/bp_ownedagain",
+                                     "fsd/content/mod/bp_mixed", "fsd/content/mod/bp_writes"}) {
+            const bool generated = key.ends_with("bp_writes");
+            const bool mixed = key.ends_with("bp_mixed");
+            json files = json::object();
+            const auto fileRecord = [&](int order) -> json {
+                if (generated) return {{"effective_provider", {{"kind", "generated"}}},
+                                       {"candidates", {{"1", "generated_input"}}}};
+                return {{"effective_provider", {{"kind", "mod"}, {"integration_order", order}}},
+                        {"candidates", {{std::to_string(order), "won"},
+                                        {std::to_string(1 - order), "overwritten"}}}};
+            };
+            files[key + ".uasset"] = fileRecord(0);
+            if (generated || mixed) files[key + ".uexp"] = fileRecord(1);
+            manifest["packages"].push_back({{"package", key},
+                {"status", generated ? "generated" : mixed ? "mixed" : "effective"},
+                {"effective_mod_order", generated || mixed ? json(nullptr) : json(0)},
+                {"files", files}});
+        }
+        const auto directory = exe.parent_path() / "mintfixed-bpcrash";
+        fs::create_directories(directory);
+        { std::ofstream out(directory / "package_ownership.json"); out << manifest.dump(); }
+        CHECK(mintfixed::LoadOwnership(exe).valid);
+        const auto reportWithFrame = reportText +
+            "#2  /Game/Mod/BP_Writes.BP_CustomCosmetics_C:ConfigureCosmetics\n"
+            "     offset : 0x0000 / 0x0038   EX_LetObj\n"
+            "#3  /Game/Data/BP_GameData.BP_GameData_C:GetVanityCategoryIcon\n";
+        const auto owned = analyse("static-owned.txt", reportWithFrame.c_str());
+        CHECK(has(owned, "analysis.ownership        : verified_current_installation"));
+        CHECK(has(owned, "static_mod_evidence.resolved_import.total : 1"));
+        CHECK(has(owned, "static_mod_evidence.resolved_import[1].mod : Winning mod (integration_order=0)"));
+        CHECK(!has(owned, "static_mod_evidence.resolved_import[2].mod"));
+        CHECK(has(owned, "fsd/content/mod/bp_mixed; mixed_header_provider"));
+        CHECK(!has(owned, "static_mod_rank"));
+        // The second mod is overwritten for ordinary packages, but wins
+        // the mixed sidecar and is a generated input elsewhere.
+        CHECK(has(owned, "file[uexp].provider : mod Overwritten mod (integration_order=1)"));
+        CHECK(has(owned, "possible_source : Overwritten mod (integration_order=1; generated_input)"));
+        CHECK(!has(owned, ".mod       : Overwritten mod"));
+        CHECK(has(owned, "static_mod_evidence.resolved_import[1].packages.total : 3"));
+        CHECK(has(owned, "generated_packages.total  : 1"));
+        CHECK(has(owned, "generated_match[1].package : fsd/content/mod/bp_writes"));
+        CHECK(has(owned, "generated_match[1].ownership : generated"));
+        CHECK(has(owned, "ownership : mixed"));
+        CHECK(has(owned, "generated_write[1].receiver      : explicit_context_unknown_instance"));
+        CHECK(has(owned, "write_scan.listed_groups  : 0"));
+        CHECK(has(owned, "write_scan.generated_groups : 2"));
+        CHECK(has(owned, "frame_map[1].ownership : generated"));
+        CHECK(!has(owned, "frame_map[1].mod"));
+        const auto ownedWarm = analyse("static-owned-warm.txt", reportWithFrame.c_str());
+        CHECK(evidenceOnly(ownedWarm) == evidenceOnly(owned));
+
+        // Exercise the same ledger in the legacy Mintfixed and compatibility
+        // sections. A third, unrecorded source remains a possible source,
+        // but the two recorded providers must not be repeated in modLines.
+        manifest["source_mods"].push_back({{"integration_order", 2},
+            {"name", "Unrecorded source"}, {"provider", "file"},
+            {"modio_mod_id", nullptr}, {"modio_file_id", nullptr}});
+        { std::ofstream out(directory / "package_ownership.json"); out << manifest.dump(); }
+        json legacy = {{"schema_version", 2}, {"producer", "mintfixed"},
+            {"generated_unix_ms", 123}, {"captured_after_successful_install", true},
+            {"installed_pak", manifest["installed_pak"]}, {"installed_mods", json::array()}};
+        for (int i = 0; i < 3; ++i) {
+            json indexed = json::array({"FSD/Content/Mod/BP_Mixed.uasset"});
+            if (i == 1) indexed.push_back("FSD/Content/Mod/BP_Writes.uasset");
+            legacy["installed_mods"].push_back({
+                {"name", manifest["source_mods"][i]["name"]}, {"provider", "file"},
+                {"integration_order", i}, {"archive_type", "pak_or_unknown"},
+                {"archive", {{"path", shared::PathUtf8(temp / ("source" + std::to_string(i) + ".pak"))},
+                    {"exists", false}, {"byte_size", 0}, {"modified_unix_ms", nullptr}}},
+                {"archive_index", {{"status", "complete"}, {"paks", json::array({
+                    {{"member", nullptr}, {"complete", true}, {"packages", indexed}}
+                })}}}
+            });
+        }
+        const auto contextPath = directory / "crash_context.json";
+        { std::ofstream out(contextPath); out << legacy.dump(); }
+        const auto loaded = mintfixed::Load(exe);
+        CHECK(loaded.valid && mintfixed::LoadOwnership(exe, &loaded.context).valid);
+        const std::string native =
+            "time    : 2026-11-15 18:20:46\n"
+            "--- native context ---\n"
+            "module  : 0x00007FF700000000  size 0x10000\n"
+            "rip     : 0x00007FF700001000  (+0x1000)\n"
+            "bytes   : 41 75 CC 18 7D 13 48 6B C8 58 49 8B 40 10 48 8B\n";
+        {
+            std::ofstream log(exe.parent_path() / "bitfix.txt");
+            log << "2026-11-15 18:00:31.878541500 [INFO] <bitfix:24>:bitfix v0.1.0-7cd8ee9 loaded\n"
+                << "2026-11-15 18:00:31.901697300 [INFO] <bitfix:291>:calling patcher cap/1: on 7FF700001000\n"
+                << "2026-11-15 18:00:31.901714700 [INFO] <bitfix:142>:writing 75 to 7FF700001001\n"
+                << "2026-11-15 18:00:31.902662600 [INFO] <bitfix:80>:done executing\n";
+        }
+        const auto legacyReport = [&](const char* child) {
+            return native + "assert  : Could not find SuperStruct MissingParent_C to create " + child + "\n"
+                "--- blueprint call stack (2 frames) ---\n"
+                "#0 /Game/Mod/BP_Mixed.BP_CustomCosmetics_C:ConfigureCosmetics\n"
+                "#1 /Game/Mod/BP_Writes.BP_CustomCosmetics_C:ConfigureCosmetics\n";
+        };
+        const auto legacyMixed = analyse("legacy-mixed.txt", legacyReport("BP_Mixed_C").c_str());
+        CHECK(has(legacyMixed, "asset[1].ownership        : mixed"));
+        CHECK(has(legacyMixed, "asset[1].source_pak_hits  : 3"));
+        CHECK(has(legacyMixed, "asset[1].file[uasset].provider : mod Winning mod (integration_order=0)"));
+        CHECK(has(legacyMixed, "asset[1].file[uexp].provider : mod Overwritten mod (integration_order=1)"));
+        CHECK(has(legacyMixed, "asset[2].ownership        : generated"));
+        CHECK(has(legacyMixed, "asset[2].source_pak_hits  : 1"));
+        CHECK(has(legacyMixed, "asset[2].file[uasset].possible_source : Overwritten mod (integration_order=1; generated_input)"));
+        CHECK(has(legacyMixed, "child[1].ownership   : mixed"));
+        CHECK(has(legacyMixed, "child[1].file[uasset].provider : mod Winning mod (integration_order=0)"));
+        CHECK(has(legacyMixed, "child[1].file[uexp].provider : mod Overwritten mod (integration_order=1)"));
+        CHECK(has(legacyMixed, "child[1].additional_source.total : 1"));
+        CHECK(has(legacyMixed, "child[1].additional_source[1] : Unrecorded source (integration_order=2)"));
+        CHECK(!has(legacyMixed, "child[1].additional_source[2]"));
+        const auto legacyGenerated = analyse("legacy-generated.txt", legacyReport("BP_Writes_C").c_str());
+        CHECK(has(legacyGenerated, "child[1].ownership   : generated"));
+        CHECK(has(legacyGenerated, "child[1].file[uasset].provider : generated"));
+        CHECK(has(legacyGenerated, "child[1].file[uasset].possible_source : Overwritten mod (integration_order=1; generated_input)"));
+        CHECK(has(legacyGenerated, "child[1].additional_source.total : 0"));
+        const auto checkOrder = [&](const std::string& result, bool enabled) {
+            const auto mint = result.find("--- mintfixed mod attribution");
+            const auto compat = result.find("--- blueprint compatibility");
+            const auto bitfix = result.find("--- bitfix patches");
+            const auto stat = result.find("--- static Blueprint symbol evidence");
+            CHECK(mint != std::string::npos && mint < compat && compat < bitfix && bitfix != std::string::npos);
+            CHECK(enabled ? bitfix < stat && stat != std::string::npos : stat == std::string::npos);
+        };
+        checkOrder(legacyMixed, true);
+        const auto legacyOff = temp / "legacy-static-off.txt";
+        { std::ofstream(legacyOff) << legacyReport("BP_Mixed_C"); }
+        CHECK(triage::AppendTo(legacyOff, exe, {}));
+        {
+            std::ifstream in(legacyOff);
+            const std::string result((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            checkOrder(result, false);
+        }
+        // Bitfix must still run when the bounded asset reader refuses a
+        // report, regardless of the experimental setting. Repeating triage
+        // must not append a second Bitfix section.
+        for (const bool enabled : {false, true}) {
+            const auto oversized = temp / (enabled ? "large-static-on.txt" : "large-static-off.txt");
+            {
+                std::ofstream out(oversized, std::ios::binary);
+                out << legacyReport("BP_Mixed_C");
+                const std::string padding(1023, 'x');
+                for (int i = 0; i < 16 * 1024 + 1; ++i) out << padding << '\n';
+            }
+            CHECK(triage::AppendTo(oversized, exe, {}, enabled));
+            CHECK(triage::AppendTo(oversized, exe, {}, enabled));
+            std::ifstream in(oversized, std::ios::binary);
+            const std::string result((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            const auto bitfix = result.find("--- bitfix patches");
+            CHECK(bitfix != std::string::npos);
+            if (bitfix != std::string::npos)
+                CHECK(result.find("--- bitfix patches", bitfix + 1) == std::string::npos);
+            CHECK(has(result, "observed: cap/1 wrote 1 of the 16 bytes"));
+            CHECK(!has(result, "--- mintfixed mod attribution"));
+            CHECK(!has(result, "--- blueprint compatibility"));
+            CHECK(!has(result, "--- static Blueprint symbol evidence"));
+        }
+        fs::remove(exe.parent_path() / "bitfix.txt");
+
+        // Deterministically expire the scan after the first merged header
+        // (BP_Mixed). Collected evidence must still be grouped and printed.
+        {
+            analysis::ScanHooks hooks;
+            int checks = 0;
+            hooks.stopBeforeHeader = [&](const fs::path& path) {
+                return path == merged && ++checks == 2;
+            };
+            const auto timed = temp / "static-mid-timeout.txt";
+            { std::ofstream(timed) << reportWithFrame; }
+            CHECK(analysis::AppendTo(timed, exe, {}, true, std::chrono::seconds(5), &hooks));
+            std::ifstream in(timed);
+            const std::string result((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            CHECK(checks == 2);
+            CHECK(has(result, "analysis.coverage         : capped_time"));
+            CHECK(has(result, "static_mod_evidence.coverage : capped_time"));
+            CHECK(has(result, "analysis.deadline        : capped_time"));
+            CHECK(has(result, "write_scan.coverage       : capped_time"));
+            CHECK(has(result, "static_mod_evidence.resolved_import.total : 1"));
+            CHECK(has(result, "fsd/content/mod/bp_mixed; mixed_header_provider"));
+            CHECK(has(result, "possible_source.coverage : capped_time"));
+            const auto staticPart = evidenceOnly(result);
+            CHECK(has(staticPart, "additional_source.total : 1"));
+            CHECK(has(staticPart, "additional_source : Unrecorded source (integration_order=2)"));
+        }
+        fs::remove(contextPath);
+        // Alter the stamp at the archive commit boundary, not by racing a
+        // worker thread. Neither resource evidence nor frame mapping survives.
+        {
+            const auto originalStamp = fs::last_write_time(merged);
+            const auto originalSize = fs::file_size(merged);
+            analysis::ScanHooks hooks;
+            hooks.beforeResourceVerify = [&](const fs::path& path) {
+                if (path == merged) {
+                    std::ofstream out(path, std::ios::binary | std::ios::app);
+                    out.put('X');
+                    out.close();
+                    CHECK(static_cast<bool>(out));
+                }
+            };
+            const auto changed = temp / "static-changed-pak.txt";
+            { std::ofstream(changed) << reportWithFrame; }
+            CHECK(analysis::AppendTo(changed, exe, {}, true, std::chrono::seconds(5), &hooks));
+            fs::resize_file(merged, originalSize);
+            fs::last_write_time(merged, originalStamp);
+            std::ifstream in(changed);
+            const std::string result((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            CHECK(has(result, "analysis.paks_changed_or_unverified : 1"));
+            CHECK(has(result, "analysis.headers_discarded : 4"));
+            CHECK(has(result, "analysis.headers_not_parsed : 4"));
+            CHECK(has(result, "static_mod_evidence.resolved_import.total : 0"));
+            CHECK(has(result, "write_scan.related_writes     : 0"));
+            CHECK(has(result, "frame_map.candidate_copies : 0"));
+            CHECK(has(result, "frame_map.paks_changed_or_unverified : 1"));
+            CHECK(has(result, "frame_map.paks_unreadable : 0"));
+            CHECK(has(result, "frame_map.discarded_copies : 1"));
+        }
+
+        // Exceed the display limits for generated packages and assignments.
+        // Every discovered group contributes to totals, not necessarily display.
+        manifest["source_mods"] = json::array();
+        manifest["packages"] = json::array();
+        std::vector<PakFile> manyFiles;
+        for (int i = 0; i < 25; ++i) {
+            const bool isGenerated = i >= 18;
+            const auto name = "BP_Many" + std::to_string(i);
+            const auto key = "fsd/content/mod/" + symbols::Folded(name);
+            if (!isGenerated)
+                manifest["source_mods"].push_back({{"integration_order", i},
+                    {"name", "Owner " + std::to_string(i)}, {"provider", "file"},
+                    {"modio_mod_id", nullptr}, {"modio_file_id", nullptr}});
+            manyFiles.push_back({name + ".uasset", writeHeader});
+            manyFiles.push_back({name + ".uexp", writePayload});
+            const json record = isGenerated
+                ? json{{"effective_provider", {{"kind", "generated"}}}, {"candidates", json::object()}}
+                : json{{"effective_provider", {{"kind", "mod"}, {"integration_order", i}}},
+                       {"candidates", {{std::to_string(i), "won"}}}};
+            manifest["packages"].push_back({{"package", key},
+                {"status", isGenerated ? "generated" : "effective"},
+                {"effective_mod_order", isGenerated ? json(nullptr) : json(i)},
+                {"files", {{key + ".uasset", record}, {key + ".uexp", record}}}});
+        }
+        WritePak(merged, "FSD/Content/Mod/", manyFiles);
+        const auto manyMs = mintfixed::FileModifiedUnixMs(merged);
+        CHECK(manyMs.has_value());
+        manifest["installed_pak"] = {{"path", shared::PathUtf8(merged)}, {"exists", true},
+            {"byte_size", fs::file_size(merged)}, {"modified_unix_ms", manyMs.value_or(0ULL)}};
+        { std::ofstream out(directory / "package_ownership.json"); out << manifest.dump(); }
+        CHECK(mintfixed::LoadOwnership(exe).valid);
+        const auto qualifiedReport = reportText +
+            "#2 /Game/Data/BP_GameData.BP_GameData_C:GetVanityCategoryIcon\n";
+        const auto full = analyse("static-all.txt", qualifiedReport.c_str());
+        CHECK(!has(full, "static_mod_rank"));
+        CHECK(has(full, "static_mod_evidence.resolved_import.total : 18"));
+        CHECK(has(full, "static_mod_evidence.resolved_import.omitted : 3"));
+        CHECK(!has(full, "static_mod_evidence.resolved_import[16].mod"));
+        CHECK(has(full, "symbol_match[15].package : "));
+        CHECK(!has(full, "symbol_match[16].package : "));
+        CHECK(has(full, "generated_packages.total  : 7"));
+        CHECK(has(full, "generated_match.omitted   : 2"));
+        CHECK(!has(full, "generated_match[6].package : "));
+        CHECK(has(full, "write_scan.related_writes     : 75"));
+        CHECK(has(full, "static_write.total        : 36"));
+        CHECK(has(full, "static_write.omitted      : 21"));
+        CHECK(has(full, "generated_write.total     : 14"));
+        CHECK(has(full, "generated_write.omitted   : 6"));
+        CHECK(has(full, "write_scan.listed_groups  : 15"));
+        CHECK(has(full, "write_scan.generated_groups : 8"));
+        CHECK(!has(full, "static_write[16].property"));
+        CHECK(!has(full, "generated_write[9].property"));
+
+        // The general assignment budget is exhausted before the exact frame
+        // package (sorted last). Its independent frame pass must still map it.
+        fs::remove(directory / "package_ownership.json");
+        manyFiles.clear();
+        for (int i = 0; i < 513; ++i) {
+            const auto name = "AA_Match" + std::to_string(i);
+            manyFiles.push_back({name + ".uasset", writeHeader});
+            manyFiles.push_back({name + ".uexp", writePayload});
+        }
+        manyFiles.push_back({"ZZ_Frame.uasset", writeHeader});
+        manyFiles.push_back({"ZZ_Frame.uexp", writePayload});
+        WritePak(merged, "FSD/Content/Mod/", manyFiles);
+        const auto starvationReport = reportText +
+            "#2 /Game/Mod/ZZ_Frame.BP_CustomCosmetics_C:ConfigureCosmetics\n"
+            "     offset : 0x0000 / 0x0038   EX_LetObj\n";
+        const auto starved = analyse("static-frame-first.txt", starvationReport.c_str());
+        CHECK(has(starved, "write_scan.coverage       : capped\n"));
+        CHECK(has(starved, "write_scan.packages_attempted : 512"));
+        CHECK(has(starved, "frame_map.candidate_copies : 1"));
+        CHECK(has(starved, "frame_map.coverage        : inspected_mod_pak_copies"));
+        CHECK(has(starved, "frame_map[1].function      : /Game/mod/zz_frame.BP_CustomCosmetics_C.ConfigureCosmetics"));
+    }
+    // Static analysis is opt-in. A zero budget is a deterministic deadline test.
+    const auto disabled = temp / "disabled.txt";
+    { std::ofstream(disabled) << reportText; }
+    CHECK(triage::AppendTo(disabled, exe, {}));
+    {
+        std::ifstream in(disabled);
+        const std::string report((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        CHECK(!has(report, "--- static Blueprint symbol evidence"));
+        CHECK(has(report, "--- load triage"));
+    }
+    const auto expired = temp / "expired.txt";
+    { std::ofstream(expired) << reportText; }
+    CHECK(triage::AppendTo(expired, exe, {}, true, std::chrono::milliseconds(0)));
+    {
+        std::ifstream in(expired);
+        const std::string report((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        CHECK(has(report, "analysis.coverage         : capped_time"));
+        CHECK(report.find("--- load triage") < report.find("--- static Blueprint symbol evidence"));
+    }
+    // Neither fatal nor Blueprint evidence: no compatibility/static section.
     const std::string plainCrash = analyse("plain.txt", "assert  : Assertion failed: x\n");
     CHECK(!has(plainCrash, "--- blueprint compatibility"));
 }
@@ -814,8 +1570,99 @@ void TestBitfix()
     std::printf("bitfix ok\n");
 }
 
+
+void TestStaticBytecode()
+{
+    using namespace bpc;
+    package::Tables tables;
+    tables.names = {"None", "Texture", "SomeLocal", "Owner"};
+    tables.exports.resize(1);
+    tables.exports[0].objectName = {3, 0};
+    tables.editorFiltered = true;
+    const auto path = [](std::string& data, std::int32_t name) {
+        Put<std::int32_t>(data, 1);
+        Put<std::int32_t>(data, name);
+        Put<std::int32_t>(data, 0);
+        Put<std::int32_t>(data, 1);
+    };
+    std::string script;
+    script.push_back(0x5f); // LetObj
+    script.push_back(0x01); path(script, 1); // InstanceVariable
+    script.push_back(0x2a); // NoObject
+    script.push_back(0x14); // LetBool
+    script.push_back(0x00); path(script, 2); // LocalVariable
+    script.push_back(0x27); // True
+    script.push_back(0x21); // NameConst (8 disk, 12 memory)
+    Put<std::int32_t>(script, 1); Put<std::int32_t>(script, 0);
+    script.push_back(0x20); Put<std::int32_t>(script, 1); // ObjectConst
+    script.push_back(0x6a); // InstrumentationEvent
+    script.push_back(0x53);
+    const auto span = [](const std::string& s) { return std::span<const char>(s.data(), s.size()); };
+    constexpr std::size_t memorySize = 11 + 11 + 13 + 9 + 2 + 1;
+    auto decoded = bytecode::Walker(span(script), tables, memorySize).Run();
+    CHECK(decoded.complete && decoded.writes.size() == 1);
+    if (!decoded.writes.empty()) {
+        CHECK(decoded.writes[0].destination.field.segments[0] == "Texture");
+        CHECK(decoded.writes[0].memoryOffset == 0);
+        CHECK(decoded.writes[0].destination.receiver == bytecode::Receiver::CurrentObject);
+    }
+    const auto* name = bytecode::AtMemoryOffset(decoded, 22);
+    CHECK(name && name->opcode == 0x21 && name->diskOffset == 38);
+    CHECK(!bytecode::AtMemoryOffset(decoded, 23));
+    CHECK(!bytecode::Walker(span(script), tables, memorySize - 1).Run().complete);
+    for (std::size_t i = 0; i < script.size(); ++i)
+        CHECK(!bytecode::Walker(span(script).first(i), tables, memorySize).Run().complete);
+    auto malformed = script;
+    malformed.back() = static_cast<char>(0xff);
+    auto failed = bytecode::Walker(span(malformed), tables, memorySize).Run();
+    CHECK(!failed.complete && failed.writes.empty() && failed.expressions.empty());
+    // Tagged cooked function with one FProperty definition and a strict trailer.
+    std::string payload;
+    const auto i32 = [&](std::int32_t n) { Put<std::int32_t>(payload, n); };
+    i32(0); i32(0); // None tag
+    i32(0); // no GUID
+    i32(0); // super
+    i32(0); // children
+    i32(0); // properties
+    i32(static_cast<std::int32_t>(memorySize));
+    i32(static_cast<std::int32_t>(script.size()));
+    payload += script;
+    i32(0); i32(0); i32(0); // flags, event graph, offset
+    auto view = bytecode::FunctionReader(span(payload), tables).ReadScript();
+    CHECK(view && view->memorySize == memorySize && view->bytes.size() == script.size());
+    if (view) CHECK(bytecode::Walker(view->bytes, tables, view->memorySize).Run().complete);
+    payload.push_back(0);
+    CHECK(!bytecode::FunctionReader(span(payload), tables).ReadScript());
+    payload.pop_back();
+    tables.names[0] = "none";
+    CHECK(bytecode::FunctionReader(span(payload), tables).ReadScript());
+    // A real FProperty descriptor with a mixed-case name-map entry.
+    // Name() folds type names before dispatch; all six integer variants must work.
+    for (const auto* type : {"Int8Property", "Int16Property", "Int64Property",
+                             "UInt16Property", "UInt32Property", "UInt64Property"}) {
+        tables.names.push_back(type);
+        std::string property;
+        Put<std::int32_t>(property, static_cast<std::int32_t>(tables.names.size() - 1));
+        Put<std::int32_t>(property, 0); // type FName
+        Put<std::int32_t>(property, 2); Put<std::int32_t>(property, 0); // name
+        property.append(4 + 4 + 4 + 8 + 2, '\0');
+        property.append(8 + 1, '\0'); // rep-notify FName and condition
+        auto withProperty = payload;
+        withProperty[20] = 1; // property count, little endian
+        withProperty.insert(24, property);
+        CHECK(bytecode::FunctionReader(span(withProperty), tables).ReadScript());
+        tables.names.pop_back();
+    }
+    tables.unversionedProperties = true;
+    CHECK(!bytecode::FunctionReader(span(payload), tables).ReadScript());
+    tables.names[1] = std::string(4097, 'X');
+    CHECK(!bytecode::Walker(span(script), tables, memorySize).Run().complete);
+}
+
+
 int main()
 {
+    TestStaticBytecode();
     TestBitfix();
     TestBlueprintRefs();
     TestNames();

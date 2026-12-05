@@ -277,8 +277,12 @@ verdict                   : stale_copy
   `parent_package_not_installed`: the mod that provides it is missing, or older than that class.
 
 It reads v10/v11 paks with stored or zlib entries, which covers the game's pak on UE 4.25-4.27 and MINT's.
-With a mintfixed `crash_context.json` beside the reporter each package also lists the mods that ship it;
-without one the pak is the answer.
+With a Mintfixed `crash_context.json` beside the reporter, each package can also list possible source
+mods. A validated `package_ownership.json` annotates the effective source or per-file providers
+(including mixed packages and generated inputs), suppressing only explicitly discarded contributions.
+A source-index candidate already represented or explicitly discarded by the ledger
+is not repeated in the package-level list; other candidates are shown as additional
+sources. Without these optional files the physical PAK is the available source evidence.
 
 ### bitfix patches
 
@@ -514,3 +518,89 @@ MIT, see [LICENSE](LICENSE).
 - [nlohmann/json](https://github.com/nlohmann/json) v3.12.0 (MIT), header-only, fetched and SHA-256 pinned by CMake.
 - [Dumper-7](https://github.com/Encryqed/Dumper-7). The generic FNamePool, GObjects and
   ProcessEvent resolution techniques in `src/dll/Endpoint.cpp` are cut-down ports of its scanners.
+
+
+### Experimental static Blueprint symbol evidence
+
+Opt in with `static_analysis = 1` in the `bpcrash.cfg` beside the loader.
+It is off by default, including manual `--triage`. The loader writes and
+flushes the original load-triage, Mintfixed, compatibility and bitfix
+sections before the experimental pass. The static pass has a cooperative
+five-second wall-clock scan budget; it checks between work units and within
+long decoding loops, and reports `capped_time` on expiration. Already collected
+evidence is grouped and formatted after the scan regardless of expiration.
+A blocking OS file operation cannot be interrupted by this deadline.
+
+After exit, the loader matches active Blueprint frames, typed local object
+references and clearly labelled invalid return-value locals against decoded
+UE4.27 package name maps, imports and exports. It follows bounded resource
+outer chains to report resolved imported identities, distinguishes definitions
+from imports. Generic engine events are excluded and name-map-only matches
+are counted rather than individually listed. Symbol rarity is measured across
+successfully inspected package copies and used only to prioritize package evidence. The innermost two
+frames receive the highest relevance, the next two medium relevance, and
+later inspected frames lower relevance. Unknown package
+layouts, malformed tables, unsupported entries and scan limits are reported.
+
+Imports and name matches alone do not establish calls, property writes,
+execution or causation. The separate bytecode pass below provides additional
+static assignment evidence.
+
+An optional `package_ownership.json` (see
+[the proposed contract](https://github.com/Wasserkleber/mintfixed/pull/19))
+maps packages in the current merged PAK to their original effective mod when
+the fingerprint and source table validate. Generated, mixed and ambiguous
+packages do not get a single owner. Qualified export definitions and resolved
+imports for reported frame identities are grouped by evidence kind and source
+mod, in integration order, without a numerical mod score. Only the actual header provider is credited with qualified resource-map
+evidence; sidecar providers and generated inputs are annotated separately
+as per-file provenance.
+Generated package evidence is listed separately. Mixed, generated and unknown
+packages retain per-file providers and non-discarded candidates. Source-index
+matches are suppressed only when the ledger explicitly records all known
+contributions from that mod as overwritten or rejected. The reporter still analyzes physical PAKs
+without Mintfixed or either manifest. Neither runtime hooks nor dependencies
+are changed.
+
+The package reader also exposes typed UFunction export discovery and bounded
+payload views for inline and split `.uasset`/`.uexp` layouts, used by the
+tagged UStruct script reader and bytecode decoder.
+The PAK adapter resolves the header and export sidecar within the same physical
+archive; absent or unreadable payloads do not borrow bytes from other mods.
+
+The experimental bytecode module now ports AssetGen's UE4.27 walker with
+bounded operand reads, separate disk/runtime offsets and conservative direct
+assignment evidence. The cooked tagged-function envelope reader rejects
+unsupported layouts. The post-exit report now lists bounded class-related assignment evidence
+from symbol-matching mod packages, separately from import/export evidence.
+It does not infer a runtime receiver or causal property value. Repeated writes
+in the same physical PAK, package, function, declaring field and receiver
+category are grouped with their occurrence count and earliest offset. Explicit
+context writes rank ahead of default-object and current-object writes; within
+those tiers qualified class correlations and crash proximity rank first.
+Generated writes have their own list. Display caps apply separately to
+package matches, qualified mod evidence, symbols, grouped assignments and
+frame mappings. Total and omitted counters distinguish output limits from
+analysis work limits. The scanner only finds supported direct assignments;
+native or Lua setters, by-reference struct or array operations, out-parameters,
+data assets and DataTable rows are outside this evidence model.
+
+The static analysis is uncached. Each scan reads the relevant entries from
+the current physical PAKs and checks file size and modification time before
+and after reading. A changed archive's evidence is discarded separately from
+parse failures; this metadata check is not content authentication.
+
+The static scanner treats case-colliding PAK entries as unreadable and rejects
+invalid index ranges and zlib checksums. Reported assignment candidates are
+heuristic static relationships, not probabilities or a determination of runtime
+causation.
+
+For exact stack-frame packages in the inspected mod PAKs, the decoder also
+compares the function identity, reported runtime script size and opcode before
+showing a candidate disk offset. This does not verify which copy was actually
+loaded. Each mapping also reports the verified merged-package ownership when
+available, otherwise it identifies unresolved ownership or a physical PAK copy.
+Vanilla-only frames are not mapped by this mod scan. Exact frame packages
+are inspected before general symbol candidates, under independent package,
+function and byte budgets. `frame_map.coverage` and its counters describe
+incomplete scans separately from a zero-match result.
