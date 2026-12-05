@@ -1052,7 +1052,8 @@ void TestPakCompatibility()
     CHECK(has(staticReport, "symbol_match[1].name    : GetVanityCategoryIcon"));
     CHECK(has(staticReport, "symbol_match[1].evidence: resolved_import"));
     CHECK(has(staticReport, "symbol_match[1].identity: /Game/Data/BP_GameData.BP_GameData_C.GetVanityCategoryIcon"));
-    CHECK(has(staticReport, "evidence: name_map"));
+    CHECK(has(staticReport, "name_map_only.packages    : 1"));
+    CHECK(!has(staticReport, "evidence: name_map"));
     CHECK(!has(staticReport, "name    : GetVanityCategoryIconExtra"));
     CHECK(has(staticReport, "verification.causation    : not_established"));
     CHECK(has(staticReport, "write_scan.related_writes     : 3"));
@@ -1061,7 +1062,7 @@ void TestPakCompatibility()
     CHECK(has(staticReport, "static_write[1].receiver      : explicit_context_unknown_instance"));
     CHECK(has(staticReport, "static_write[2].receiver      : current_object"));
     CHECK(has(staticReport, "static_write[2].memory_offset : 0; disk_offset=0; occurrences=2"));
-    CHECK(has(staticReport, "static_mod_rank.total      : 0"));
+    CHECK(has(staticReport, "static_mod_evidence.total : 0"));
     CHECK(has(staticReport, "static_write[1].property_owner: /Game/Data/BP_GameData.BP_GameData_C"));
     CHECK(has(staticReport, "static_write[1].property      : VanityIcon"));
     CHECK(has(staticReport, "static_write[1].memory_offset : 22"));
@@ -1158,17 +1159,20 @@ void TestPakCompatibility()
         CHECK(mintfixed::LoadOwnership(exe).valid);
         const auto reportWithFrame = reportText +
             "#2  /Game/Mod/BP_Writes.BP_CustomCosmetics_C:ConfigureCosmetics\n"
-            "     offset : 0x0000 / 0x0038   EX_LetObj\n";
+            "     offset : 0x0000 / 0x0038   EX_LetObj\n"
+            "#3  /Game/Data/BP_GameData.BP_GameData_C:GetVanityCategoryIcon\n";
         const auto owned = analyse("static-owned.txt", reportWithFrame.c_str());
         CHECK(has(owned, "analysis.ownership        : verified_current_installation"));
-        CHECK(has(owned, "static_mod_rank.total      : 1"));
-        CHECK(has(owned, "static_mod_rank[1].mod : Winning mod (integration_order=0)"));
+        CHECK(has(owned, "static_mod_evidence.resolved_import.total : 2"));
+        CHECK(has(owned, "static_mod_evidence.resolved_import[1].mod : Winning mod (integration_order=0)"));
+        CHECK(has(owned, "static_mod_evidence.resolved_import[2].mod : Overwritten mod (integration_order=1)"));
+        CHECK(!has(owned, "static_mod_rank"));
         // The second mod is overwritten for ordinary packages, but wins
         // the mixed sidecar and is a generated input elsewhere.
         CHECK(has(owned, "file[uexp].provider : mod Overwritten mod (integration_order=1)"));
         CHECK(has(owned, "possible_source : Overwritten mod (integration_order=1; generated_input)"));
         CHECK(!has(owned, ".mod       : Overwritten mod"));
-        CHECK(has(owned, "; packages=2; distinct_symbols="));
+        CHECK(has(owned, "static_mod_evidence.resolved_import[1].packages.total : 3"));
         CHECK(has(owned, "generated_packages.total  : 1"));
         CHECK(has(owned, "generated_match[1].package : fsd/content/mod/bp_writes"));
         CHECK(has(owned, "generated_match[1].ownership : generated"));
@@ -1178,24 +1182,11 @@ void TestPakCompatibility()
         CHECK(has(owned, "write_scan.generated_groups : 2"));
         CHECK(has(owned, "frame_map[1].ownership : generated"));
         CHECK(!has(owned, "frame_map[1].mod"));
-        const auto rankScore = owned.find("static_mod_rank[1].score : ");
-        const auto packageKey = owned.find(".package : fsd/content/mod/bp_owned\n");
-        CHECK(rankScore != std::string::npos && packageKey != std::string::npos);
-        if (rankScore != std::string::npos && packageKey != std::string::npos) {
-            const auto rankStart = rankScore + std::string_view("static_mod_rank[1].score : ").size();
-            const auto packageScore = owned.find(".score   : ", packageKey);
-            CHECK(packageScore != std::string::npos);
-            if (packageScore != std::string::npos) {
-                const auto packageStart = packageScore + std::string_view(".score   : ").size();
-                CHECK(owned.substr(rankStart, owned.find(';', rankStart) - rankStart) ==
-                      owned.substr(packageStart, owned.find('\n', packageStart) - packageStart));
-            }
-        }
         const auto ownedWarm = analyse("static-owned-warm.txt", reportWithFrame.c_str());
         CHECK(evidenceOnly(ownedWarm) == evidenceOnly(owned));
 
-        // Exceed the previous display limits for both original and generated
-        // packages/assignments. All effective owners must be printed.
+        // Exceed the display limits for generated packages and assignments.
+        // Every discovered group contributes to totals, not necessarily display.
         manifest["source_mods"] = json::array();
         manifest["packages"] = json::array();
         std::vector<PakFile> manyFiles;
@@ -1226,17 +1217,20 @@ void TestPakCompatibility()
         { std::ofstream out(directory / "package_ownership.json"); out << manifest.dump(); }
         CHECK(mintfixed::LoadOwnership(exe).valid);
         const auto full = analyse("static-all.txt", reportText.c_str());
-        CHECK(has(full, "static_mod_rank.total      : 12"));
-        CHECK(has(full, "static_mod_rank[12].mod : "));
+        CHECK(!has(full, "static_mod_rank"));
         CHECK(has(full, "symbol_match[12].package : "));
         CHECK(has(full, "generated_packages.total  : 7"));
-        CHECK(has(full, "generated_match[7].package : "));
+        CHECK(has(full, "generated_match.omitted   : 2"));
+        CHECK(!has(full, "generated_match[6].package : "));
         CHECK(has(full, "write_scan.related_writes     : 57"));
-        CHECK(has(full, "write_scan.listed_groups  : 24"));
-        CHECK(has(full, "write_scan.generated_groups : 14"));
-        CHECK(has(full, "write_scan.represented_assignments : 57"));
-        CHECK(has(full, "static_write[24].property"));
-        CHECK(has(full, "generated_write[14].property"));
+        CHECK(has(full, "static_write.total        : 24"));
+        CHECK(has(full, "static_write.omitted      : 9"));
+        CHECK(has(full, "generated_write.total     : 14"));
+        CHECK(has(full, "generated_write.omitted   : 6"));
+        CHECK(has(full, "write_scan.listed_groups  : 15"));
+        CHECK(has(full, "write_scan.generated_groups : 8"));
+        CHECK(!has(full, "static_write[16].property"));
+        CHECK(!has(full, "generated_write[9].property"));
     }
     // Neither fatal nor Blueprint evidence: no compatibility/static section.
     const std::string plainCrash = analyse("plain.txt", "assert  : Assertion failed: x\n");

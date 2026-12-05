@@ -495,7 +495,8 @@ std::string AnalyzeStaticSymbols(const std::string& report, const fs::path& game
         double score = 0;
     };
     std::vector<Hit> hits;
-    std::vector<std::size_t> frequencies(sought.size());
+    std::vector<std::size_t> frequencies(sought.size()), nameOnlyFrequencies(sought.size());
+    std::size_t nameOnlyPackages = 0;
     std::size_t paksRead = 0, attempted = 0, inspected = 0, skipped = 0, bytes = 0;
     bool capped = false;
     // A second, independently bounded phase within the existing header
@@ -695,6 +696,8 @@ std::string AnalyzeStaticSymbols(const std::string& report, const fs::path& game
         WriteGroups archiveWrites(byKey);
         const auto inspectedStart = inspected, decodedStart = scriptsDecoded;
         const auto attemptedStart = attempted, bytesStart = bytes, notParsedStart = notParsed;
+        const auto frequenciesStart = frequencies, nameOnlyFrequenciesStart = nameOnlyFrequencies;
+        const auto nameOnlyPackagesStart = nameOnlyPackages;
         const auto writeCountStart = writeCount;
         std::vector<std::string> headers;
         for (const auto& [file, entry] : reader.Files())
@@ -718,8 +721,13 @@ std::string AnalyzeStaticSymbols(const std::string& report, const fs::path& game
             const bool framePackage = frameKeys.contains(key);
             if (matches.empty() && !framePackage) continue;
             if (!matches.empty()) {
-                for (const auto& match : matches) ++frequencies[match.symbol];
-                hits.push_back({path, key, isMerged, std::move(matches)});
+                for (const auto& match : matches) {
+                    ++frequencies[match.symbol];
+                    if (match.kind == symbols::Kind::NameMap) ++nameOnlyFrequencies[match.symbol];
+                }
+                std::erase_if(matches, [](const auto& match) { return match.kind == symbols::Kind::NameMap; });
+                if (matches.empty()) ++nameOnlyPackages;
+                else hits.push_back({path, key, isMerged, std::move(matches)});
             }
             const auto functions = package::FindFunctions(*tables, ownPackage);
             if (functions.empty()) continue;
@@ -782,8 +790,9 @@ std::string AnalyzeStaticSymbols(const std::string& report, const fs::path& game
         }
         if (ReadPakStamp(path) != before) {
             ++changedPaks;
-            for (std::size_t i = hitStart; i < hits.size(); ++i)
-                for (const auto& match : hits[i].matches) --frequencies[match.symbol];
+            frequencies = frequenciesStart;
+            nameOnlyFrequencies = nameOnlyFrequenciesStart;
+            nameOnlyPackages = nameOnlyPackagesStart;
             hits.resize(hitStart);
             writeCount = writeCountStart;
             discardedHeaders += attempted - attemptedStart;
@@ -806,41 +815,37 @@ std::string AnalyzeStaticSymbols(const std::string& report, const fs::path& game
         if (a.package != b.package) return a.package < b.package;
         return a.pak < b.pak;
     });
-    // Aggregate only verified effective owners. Use the strongest evidence
-    // per crash symbol, not the sum of repeated imports across a large mod.
-    struct ModRank {
-        std::uint64_t order = 0;
-        std::map<std::size_t, double> strongest;
-        std::set<std::string> packages;
-        std::string bestPackage;
-        double score = 0, bestScore = 0;
-    };
-    std::map<std::uint64_t, ModRank> byMod;
+    // Qualified frame identities only: group by evidence kind and source,
+    // never add weights across symbols to produce a mod blame score.
+    // For non-effective packages a retained source is a possible contributor,
+    // not necessarily the file that contains the matched resource.
+    using ModEvidence = std::map<std::uint64_t, std::map<std::string, std::string>>;
+    ModEvidence exportsByMod, importsByMod;
     for (const auto& hit : hits) {
         const auto* owner = packageOwner(hit.package, hit.merged);
-        if (!owner || owner->status != "effective" || !owner->effectiveModOrder) continue;
-        auto& mod = byMod[*owner->effectiveModOrder];
-        mod.order = *owner->effectiveModOrder;
-        mod.packages.insert(hit.package);
-        if (mod.bestPackage.empty() || hit.score > mod.bestScore) {
-            mod.bestPackage = hit.package;
-            mod.bestScore = hit.score;
-        }
+        if (!owner) continue;
+        const auto add = [&](ModEvidence& group) {
+            if (owner->effectiveModOrder) {
+                group[*owner->effectiveModOrder].emplace(hit.package, "effective");
+                return;
+            }
+            for (const auto& [path, file] : owner->files) {
+                if (file.effectiveModOrder)
+                    group[*file.effectiveModOrder].emplace(hit.package, owner->status + "_file_provider");
+                for (const auto& [order, state] : file.candidates)
+                    if (state == "generated_input" || state == "ambiguous")
+                        group[order].emplace(hit.package, owner->status + "_possible_contributor");
+            }
+        };
+        bool definition = false, import = false;
         for (const auto& match : hit.matches) {
-            const auto strength = symbols::Weight(sought[match.symbol].relevance, inspected,
-                frequencies[match.symbol]) * symbols::Strength(match);
-            auto& previous = mod.strongest[match.symbol];
-            previous = (std::max)(previous, strength);
+            if (!match.qualified || match.type == "ambiguous") continue;
+            definition |= match.kind == symbols::Kind::Export;
+            import |= match.kind == symbols::Kind::Import;
         }
+        if (definition) add(exportsByMod);
+        if (import) add(importsByMod);
     }
-    std::vector<ModRank> modRanks;
-    for (auto& [order, mod] : byMod) {
-        for (const auto& [symbol, strength] : mod.strongest) mod.score += strength;
-        modRanks.push_back(std::move(mod));
-    }
-    std::sort(modRanks.begin(), modRanks.end(), [](const auto& a, const auto& b) {
-        return a.score != b.score ? a.score > b.score : a.order < b.order;
-    });
     std::sort(frameMappings.begin(), frameMappings.end(), [](const auto& a, const auto& b) {
         return std::tie(a.frame, a.pak, a.function, a.diskOffset) <
                std::tie(b.frame, b.pak, b.function, b.diskOffset);
@@ -863,19 +868,38 @@ std::string AnalyzeStaticSymbols(const std::string& report, const fs::path& game
         out << "analysis.ownership_error  : " << SafeText(ownership.error) << "\n";
     for (std::size_t i = 0; i < sought.size(); ++i)
         out << "symbol[" << i + 1 << "] : " << SafeText(sought[i].name, 128)
-            << " (headers=" << frequencies[i] << "/" << inspected << ")\n";
-    out << std::fixed << std::setprecision(2);
-    out << "static_mod_rank.total      : " << modRanks.size() << "\n";
-    out << "static_mod_rank.method     : strongest_match_per_symbol_verified_effective_owner_only\n";
-    for (std::size_t i = 0; i < modRanks.size(); ++i) {
-        const auto& mod = modRanks[i];
-        const auto prefix = "static_mod_rank[" + std::to_string(i + 1) + "].";
-        out << prefix << "mod : " << SafeText(ownership.sourceMods.at(mod.order).name)
-            << " (integration_order=" << mod.order << ")\n";
-        out << prefix << "score : " << mod.score << "; packages=" << mod.packages.size()
-            << "; distinct_symbols=" << mod.strongest.size() << "\n";
-        out << prefix << "best_package : " << SafeText(mod.bestPackage, 512) << "\n";
-    }
+            << " (headers=" << frequencies[i] << "/" << inspected
+            << "; name_map_only_headers=" << nameOnlyFrequencies[i] << ")\n";
+    out << "name_map_only.packages    : " << nameOnlyPackages << "\n";
+    constexpr std::size_t kMaxModsListed = 15, kMaxModPackages = 5, kMaxPackagesListed = 15,
+                          kMaxGeneratedListed = 5, kMaxMatchesListed = 5,
+                          kMaxWritesListed = 15, kMaxGeneratedWritesListed = 8, kMaxFrameMappingsListed = 32;
+    std::set<std::uint64_t> evidenceMods;
+    for (const auto& [order, packages] : exportsByMod) evidenceMods.insert(order);
+    for (const auto& [order, packages] : importsByMod) evidenceMods.insert(order);
+    out << "static_mod_evidence.total : " << evidenceMods.size() << "\n";
+    out << "static_mod_evidence.method : qualified_frame_identities_by_kind_not_ranked\n";
+    const auto listEvidence = [&](const std::string& kind, const ModEvidence& group) {
+        const auto label = "static_mod_evidence." + kind;
+        out << label << ".total : " << group.size() << "\n";
+        std::size_t index = 0;
+        for (const auto& [order, packages] : group) {
+            if (index >= kMaxModsListed) break;
+            const auto prefix = label + "[" + std::to_string(++index) + "].";
+            out << prefix << "mod : " << SafeText(ownership.sourceMods.at(order).name)
+                << " (integration_order=" << order << ")\n";
+            out << prefix << "packages.total : " << packages.size() << "\n";
+            std::size_t listedPackages = 0;
+            for (const auto& [key, role] : packages) {
+                if (listedPackages++ >= kMaxModPackages) break;
+                out << prefix << "package : " << SafeText(key, 512) << "; " << role << "\n";
+            }
+            out << prefix << "packages.omitted : " << (packages.size() > kMaxModPackages ? packages.size() - kMaxModPackages : 0) << "\n";
+        }
+        out << label << ".omitted : " << group.size() - index << "\n";
+    };
+    listEvidence("export_definition", exportsByMod);
+    listEvidence("resolved_import", importsByMod);
     const auto ownershipLines = [&](const std::string& prefix, const std::string& key, bool isMerged) {
         if (const auto* owner = packageOwner(key, isMerged)) {
             out << prefix << "ownership : " << owner->status << "\n";
@@ -918,17 +942,21 @@ std::string AnalyzeStaticSymbols(const std::string& report, const fs::path& game
     for (const auto& hit : hits) {
         const bool isGenerated = generated(hit.package, hit.merged);
         auto& index = isGenerated ? listedGenerated : listed;
+        if (index >= (isGenerated ? kMaxGeneratedListed : kMaxPackagesListed)) continue;
         const auto prefix = std::string(isGenerated ? "generated_match[" : "symbol_match[") +
             std::to_string(++index) + "].";
         out << prefix << "package : " << SafeText(hit.package, 512) << "\n";
         out << prefix << "pak     : " << SafeText(PathUtf8(hit.pak), 1024) << "\n";
-        out << prefix << "score   : " << hit.score << "\n";
         ownershipLines(prefix, hit.package, hit.merged);
         if (hit.merged) {
             const auto possible = possibleSources.find(hit.package);
-            if (possible != possibleSources.end())
-                for (std::size_t i = 0; i < possible->second.size() && i < 15; ++i)
+            if (possible != possibleSources.end()) {
+                out << prefix << "possible_source.total : " << possible->second.size() << "\n";
+                for (std::size_t i = 0; i < possible->second.size() && i < kMaxModsListed; ++i)
                     out << prefix << "possible_source : " << possible->second[i] << "\n";
+                out << prefix << "possible_source.omitted : " << (possible->second.size() > kMaxModsListed ?
+                    possible->second.size() - kMaxModsListed : 0) << "\n";
+            }
         }
         auto matches = hit.matches;
         const auto weight = [&](const auto& match) {
@@ -938,7 +966,9 @@ std::string AnalyzeStaticSymbols(const std::string& report, const fs::path& game
         std::stable_sort(matches.begin(), matches.end(), [&](const auto& a, const auto& b) {
             return weight(a) > weight(b);
         });
-        for (std::size_t i = 0; i < matches.size(); ++i) {
+        out << prefix << "matches.total : " << matches.size() << "\n";
+        out << prefix << "matches.omitted : " << (matches.size() > kMaxMatchesListed ? matches.size() - kMaxMatchesListed : 0) << "\n";
+        for (std::size_t i = 0; i < matches.size() && i < kMaxMatchesListed; ++i) {
             const auto& match = matches[i];
             out << prefix << "name    : " << SafeText(sought[match.symbol].name, 128)
                 << " (relevance=" << sought[match.symbol].relevance << ")\n";
@@ -952,7 +982,11 @@ std::string AnalyzeStaticSymbols(const std::string& report, const fs::path& game
                 out << prefix << "identity: " << SafeText(match.identity, 512) << "\n";
         }
     }
-    out << "verdict                   : " << (hits.empty() ? "no_name_matches_in_inspected_headers" :
+    out << "symbol_match.total        : " << hits.size() - generatedHits << "\n";
+    out << "symbol_match.omitted      : " << hits.size() - generatedHits - listed << "\n";
+    out << "generated_match.total     : " << generatedHits << "\n";
+    out << "generated_match.omitted   : " << generatedHits - listedGenerated << "\n";
+    out << "verdict                   : " << (hits.empty() ? "no_resolved_resource_matches_in_inspected_headers" :
         "potential_static_relationships") << "\n";
     out << "frame_map.scope           : inspected_mod_pak_copies_only\n";
     out << "frame_map.coverage        : " << (frameInstructions.empty() ? "no_frame_offsets" :
@@ -965,7 +999,9 @@ std::string AnalyzeStaticSymbols(const std::string& report, const fs::path& game
     out << "frame_map.decode_failures : " << frameFailures << "\n";
     out << "frame_map.frames_with_offsets : " << frameInstructions.size() << "\n";
     out << "frame_map.candidate_copies : " << mappedCopies << "\n";
-    for (std::size_t i = 0; i < frameMappings.size(); ++i) {
+    out << "frame_map.total           : " << frameMappings.size() << "\n";
+    out << "frame_map.omitted         : " << (frameMappings.size() > kMaxFrameMappingsListed ? frameMappings.size() - kMaxFrameMappingsListed : 0) << "\n";
+    for (std::size_t i = 0; i < frameMappings.size() && i < kMaxFrameMappingsListed; ++i) {
         const auto& mapping = frameMappings[i];
         const auto prefix = "frame_map[" + std::to_string(i + 1) + "].";
         out << prefix << "frame         : " << mapping.frame << "\n";
@@ -995,6 +1031,7 @@ std::string AnalyzeStaticSymbols(const std::string& report, const fs::path& game
     for (const auto* item : orderedWrites) {
         const auto& write = *item;
         auto& index = write.generated ? listedGeneratedWrites : listedWrites;
+        if (index >= (write.generated ? kMaxGeneratedWritesListed : kMaxWritesListed)) continue;
         const auto prefix = std::string(write.generated ? "generated_write[" : "static_write[") +
             std::to_string(++index) + "].";
         represented += write.occurrences;
@@ -1011,16 +1048,23 @@ std::string AnalyzeStaticSymbols(const std::string& report, const fs::path& game
             << "; disk_offset=" << write.diskOffset << "; occurrences=" << write.occurrences << "\n";
         ownershipLines(prefix, write.package, write.merged);
     }
+    const auto generatedWriteGroups = static_cast<std::size_t>(std::count_if(writes.begin(), writes.end(),
+        [](const auto& write) { return write.generated; }));
+    out << "static_write.total        : " << writes.size() - generatedWriteGroups << "\n";
+    out << "static_write.omitted      : " << writes.size() - generatedWriteGroups - listedWrites << "\n";
+    out << "generated_write.total     : " << generatedWriteGroups << "\n";
+    out << "generated_write.omitted   : " << generatedWriteGroups - listedGeneratedWrites << "\n";
     out << "write_scan.listed_groups  : " << listedWrites << "\n";
     out << "write_scan.generated_groups : " << listedGeneratedWrites << "\n";
     out << "write_scan.represented_assignments : " << represented << "\n";
     out << "write_scan.verdict        : " << (writeCount ? "potential_class_related_assignments" :
-        "no_related_direct_assignments_found_in_decoded_scripts") << "\n";
+        "none_found_in_direct_assignments") << "\n";
     out << "          Assignments are grouped by destination/function/PAK; offsets show one example.\n"
            "          Explicit context is prioritized but may resolve to self; no runtime write or corrupt value is proven.\n";
     out << "verification.causation    : not_established\n";
     out << "          Name-map matches are weak; even resolved imports do not prove calls, property writes, execution or causation.\n"
-           "          Unreadable/unsupported PAKs, limits, native setters and data-only mods can hide relationships.\n"
+           "          Unreadable/unsupported PAKs, limits, native or Lua setters, by-ref struct/array operations,\n"
+           "          out-parameters, data assets and DataTable rows can hide relationships.\n"
            "          Physical PAK discovery is not proof of runtime mounting; snapshot matches describe the current install.\n";
     return out.str();
 }
