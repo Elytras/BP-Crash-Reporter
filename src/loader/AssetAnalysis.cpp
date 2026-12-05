@@ -644,7 +644,11 @@ std::string AnalyzeStaticSymbols(const std::string& report, const fs::path& game
         pak::Reader reader(path, deadline);
         if (timeExpired()) { frameCapped = true; break; }
         if (!before) { frameChangedPaks.insert(path); continue; }
-        if (!reader.Ok()) { ++frameUnreadable; continue; }
+        if (!reader.Ok()) {
+            if (ReadPakStamp(path) != before) frameChangedPaks.insert(path);
+            else ++frameUnreadable;
+            continue;
+        }
         std::error_code ec;
         const bool isMerged = fs::equivalent(path, merged, ec) && !ec;
         std::vector<std::string> headers;
@@ -725,10 +729,15 @@ std::string AnalyzeStaticSymbols(const std::string& report, const fs::path& game
         if (timeExpired() || paksRead >= kMaxPaks || capped) { capped = true; break; }
         ++paksRead;
         const auto before = ReadPakStamp(path);
-        pak::Reader reader(path, deadline);
+        std::optional<pak::Reader> readerStorage(std::in_place, path, deadline);
+        auto& reader = *readerStorage;
         if (timeExpired()) { capped = true; break; }
         if (!before) { ++changedPaks; continue; }
-        if (!reader.Ok()) { ++skipped; continue; }
+        if (!reader.Ok()) {
+            if (ReadPakStamp(path) != before) ++changedPaks;
+            else ++skipped;
+            continue;
+        }
         std::error_code ec;
         const bool isMerged = fs::equivalent(path, merged, ec) && !ec;
         const auto hitStart = hits.size();
@@ -843,6 +852,7 @@ std::string AnalyzeStaticSymbols(const std::string& report, const fs::path& game
                 }
             }
         }
+        readerStorage.reset();
         if (hooks && hooks->beforeResourceVerify) hooks->beforeResourceVerify(path);
         if (ReadPakStamp(path) != before) {
             ++changedPaks;
@@ -1389,7 +1399,7 @@ bool AppendTo(const fs::path& report, const fs::path& gameExe,
     if (!append(sections)) return false;
     sections.clear();
     // Preserve the historical section order, even when static analysis is off.
-    const bool bitfixAppended = bpc::bitfix::AppendTo(report, gameExe);
+    const bool bitfixOk = bpc::bitfix::AppendTo(report, gameExe);
     if (staticAnalysis && body.find(kSymbolsMarker) == std::string::npos) {
         try {
             sections += AnalyzeStaticSymbols(body, gameExe, extraPaks, ownership, context, staticBudget, hooks);
@@ -1398,6 +1408,6 @@ bool AppendTo(const fs::path& report, const fs::path& gameExe,
                         SafeText(e.what()) + "\n";
         }
     }
-    return append(sections) && (appended || bitfixAppended || !sections.empty());
+    return append(sections) && bitfixOk && (appended || !sections.empty());
 }
 } // namespace bpc::analysis

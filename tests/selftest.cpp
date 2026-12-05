@@ -1069,6 +1069,20 @@ void TestPakCompatibility()
         CHECK(identities.size() == 2);
         CHECK(identities.contains("/Game/Data/BP_GameData.BP_GameData_C.GetVanityCategoryIcon"));
         CHECK(identities.contains("/Game/Other/BP_GameData.BP_GameData_C.GetVanityCategoryIcon"));
+        // A definition must not disappear merely because a different
+        // qualified class with the same short name is also imported.
+        auto definition = duplicate.exports[0];
+        definition.objectName = duplicate.imports[1].objectName;
+        duplicate.exports.push_back(definition);
+        const auto bothKinds = symbols::Matcher(query).MatchTables(duplicate, "/Game/Other/BP_GameData");
+        CHECK(std::any_of(bothKinds.begin(), bothKinds.end(), [&](const auto& match) {
+            return query[match.symbol].name == "BP_GameData_C" && match.qualified &&
+                match.kind == symbols::Kind::Export;
+        }));
+        CHECK(std::any_of(bothKinds.begin(), bothKinds.end(), [&](const auto& match) {
+            return query[match.symbol].name == "BP_GameData_C" && match.qualified &&
+                match.kind == symbols::Kind::Import;
+        }));
         const auto weak = symbols::FromReport(reportText);
         const auto weakMatches = symbols::Matcher(weak).MatchTables(duplicate, "/Game/Mod/BP_CustomCosmetics");
         CHECK(std::any_of(weakMatches.begin(), weakMatches.end(), [&](const auto& match) {
@@ -1334,17 +1348,20 @@ void TestPakCompatibility()
         // worker thread. Neither resource evidence nor frame mapping survives.
         {
             const auto originalStamp = fs::last_write_time(merged);
+            const auto originalSize = fs::file_size(merged);
             analysis::ScanHooks hooks;
             hooks.beforeResourceVerify = [&](const fs::path& path) {
                 if (path == merged) {
-                    std::error_code ec;
-                    fs::last_write_time(path, originalStamp + std::chrono::seconds(2), ec);
-                    CHECK(!ec);
+                    std::ofstream out(path, std::ios::binary | std::ios::app);
+                    out.put('X');
+                    out.close();
+                    CHECK(static_cast<bool>(out));
                 }
             };
             const auto changed = temp / "static-changed-pak.txt";
             { std::ofstream(changed) << reportWithFrame; }
             CHECK(analysis::AppendTo(changed, exe, {}, true, std::chrono::seconds(5), &hooks));
+            fs::resize_file(merged, originalSize);
             fs::last_write_time(merged, originalStamp);
             std::ifstream in(changed);
             const std::string result((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
