@@ -58,6 +58,8 @@ inline std::vector<Symbol> FromReport(const std::string& report) {
     };
     const std::regex frame(R"(^#[0-9]+\s+(/(?:Game|Engine)/[A-Za-z0-9_./-]+\.[A-Za-z0-9_]+):([A-Za-z0-9_]+))");
     const std::regex pending(R"(^callee\s*:\s*(/(?:Game|Engine)/[A-Za-z0-9_./-]+\.[A-Za-z0-9_]+):([A-Za-z0-9_]+))");
+    const std::regex missingFunction(R"(^assert\s*:\s*.*Failed to find function ([A-Za-z0-9_]+) in ([A-Za-z0-9_]+)(?:\s|$))");
+    const std::regex missingSuper(R"(^assert\s*:\s*.*Could not find SuperStruct ([A-Za-z0-9_]+) to create ([A-Za-z0-9_]+)(?:\s|$))");
     const std::regex objectLocal(R"(^\s*(?:local|in|out|in/out|ret)\s+[^=]{1,256}=\s*([A-Za-z0-9_]+_C)')");
     const std::regex badReturn(R"(^\s*(?:local|in|out|in/out|ret)\s+CallFunc_([A-Za-z0-9_]+)_ReturnValue(?:_[0-9]+)?\s*=\s*0x[0-9a-fA-F]+\s+<bad>)");
     const auto addFrame = [&](const std::smatch& m, int relevance) {
@@ -76,8 +78,17 @@ inline std::vector<Symbol> FromReport(const std::string& report) {
             if (inStack) depth = 0;
             continue;
         }
-        if ((!inStack && !inPending) || line.size() > 4096) continue;
+        if (line.size() > 4096) continue;
         std::smatch m;
+        if (!inStack && !inPending && line.starts_with("assert")) {
+            if (std::regex_search(line, m, missingFunction)) {
+                add(m[1].str(), 3); add(m[2].str(), 2);
+            } else if (std::regex_search(line, m, missingSuper)) {
+                add(m[1].str(), 3); add(m[2].str(), 2);
+            }
+            continue;
+        }
+        if (!inStack && !inPending) continue;
         if (inStack && std::regex_search(line, m, frame)) {
             if (++depth <= 8) {
                 addFrame(m, depth <= 2 ? 2 : 1);

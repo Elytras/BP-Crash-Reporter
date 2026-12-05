@@ -526,8 +526,9 @@ from imports, and gives generic name-map matches lower weight. Symbol rarity
 is measured across successfully inspected package copies. Unknown package
 layouts, malformed tables, unsupported entries and scan limits are reported.
 
-This is static resource-table evidence, not a bytecode parser; imports and
-name matches do not establish calls, property writes, execution or causation.
+Imports and name matches alone do not establish calls, property writes,
+execution or causation. The separate bytecode pass below provides additional
+static assignment evidence.
 
 An optional `package_ownership.json` (see
 [the proposed contract](https://github.com/Wasserkleber/mintfixed/pull/19))
@@ -538,9 +539,8 @@ without Mintfixed or either manifest. Neither runtime hooks nor dependencies
 are changed.
 
 The package reader also exposes typed UFunction export discovery and bounded
-payload views for inline and split `.uasset`/`.uexp` layouts. These are
-preparatory interfaces for a future bytecode decoder, not a bytecode parser.
-They do not yet extract the UStruct script stream or report property writes.
+payload views for inline and split `.uasset`/`.uexp` layouts, used by the
+tagged UStruct script reader and bytecode decoder.
 The PAK adapter resolves the header and export sidecar within the same physical
 archive; absent or unreadable payloads do not borrow bytes from other mods.
 

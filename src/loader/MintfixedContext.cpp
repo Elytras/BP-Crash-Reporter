@@ -234,7 +234,10 @@ LoadedContext Load(const fs::path& gameExe) {
     try {
         std::ifstream in(result.source, std::ios::binary);
         if (!in) throw std::runtime_error("cannot read manifest");
-        std::string body((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        std::string body(static_cast<std::size_t>(size), '\0');
+        in.read(body.data(), static_cast<std::streamsize>(body.size()));
+        if (!in || in.peek() != std::char_traits<char>::eof())
+            throw std::runtime_error("context changed while reading");
         auto json = ParseManifest(body);
         ValidateTree(json);
         if (!json.is_object() || UnsignedField(json, "schema_version") != 2 ||

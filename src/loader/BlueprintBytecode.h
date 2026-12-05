@@ -59,6 +59,8 @@ class Walker {
     Result result_;
     static constexpr std::size_t kMaxExpressions = 200000;
     static constexpr unsigned kMaxDepth = 128;
+    static constexpr std::size_t kMaxPathText = 4096, kMaxDecodedPathText = 16 * 1024 * 1024;
+    std::size_t decodedPathText_ = 0;
     struct Node { std::uint8_t op = 0; std::optional<Destination> target; };
 
     bool Fail(const char* reason) {
@@ -97,11 +99,18 @@ class Walker {
     bool Path(FieldPath& path) {
         std::int32_t count = 0;
         if (!Read(count, 0) || count < 0 || count > 64) return Fail("invalid field path count");
+        std::size_t pathText = 0;
         for (std::int32_t i = 0; i < count; ++i) {
             package::Name n;
             if (!Read(n.index, 0) || !Read(n.number, 0) || !tables_.Valid(n))
                 return Fail("invalid field path FName");
-            path.segments.push_back(tables_.Text(n));
+            auto text = tables_.Text(n);
+            if (text.empty() || text.size() > kMaxPathText - pathText ||
+                text.size() > kMaxDecodedPathText - decodedPathText_)
+                return Fail("field path text limit");
+            pathText += text.size();
+            decodedPathText_ += text.size();
+            path.segments.push_back(std::move(text));
         }
         return Read(path.owner, 8) &&
                (tables_.ValidIndex(path.owner) || Fail("invalid field path owner"));
@@ -155,7 +164,7 @@ class Walker {
         case 0x00: case 0x01: case 0x02: case 0x48: case 0x6c: case 0x33: {
             FieldPath path;
             ok = Path(path);
-            if (ok && node.op != 0x33) {
+            if (ok && node.op != 0x33 && node.op != 0x6c) {
                 Receiver receiver = context ? Receiver::ExplicitContext : Receiver::CurrentObject;
                 if (node.op == 0x00 || node.op == 0x48) receiver = Receiver::Local;
                 else if (node.op == 0x02) receiver = Receiver::DefaultObject;

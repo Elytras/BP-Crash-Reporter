@@ -64,8 +64,14 @@ struct Cursor {
         if (count > 0) {
             const auto start = at;
             if (!Skip(n) || data[at - 1] != '\0') return false;
-            out.assign(data.data() + start, n - 1);
-            return out.find('\0') == std::string::npos;
+            // UE's positive-length FString is ANSI. Preserve non-ASCII bytes
+            // as Latin-1 codepoints rather than emitting malformed UTF-8.
+            for (std::size_t i = 0; i + 1 < n; ++i) {
+                const auto ch = static_cast<unsigned char>(data[start + i]);
+                if (!ch) return false;
+                Utf8(out, ch);
+            }
+            return true;
         }
         for (std::size_t i = 0; i < n; ++i) {
             std::uint16_t unit = 0;
@@ -121,15 +127,20 @@ struct Tables {
     // a short name. Bounded traversal prevents cyclic or hostile outer chains.
     std::string Identity(std::int32_t index, const std::string& ownPackage = {}) const {
         std::vector<std::string> parts;
+        std::string explicitRoot;
         for (unsigned depth = 0; index && depth < 32; ++depth) {
             if (!ValidIndex(index)) return {};
             if (index < 0) {
                 const auto& item = imports[static_cast<std::size_t>(-static_cast<std::int64_t>(index) - 1)];
                 parts.push_back(Text(item.objectName));
                 index = item.outer;
-                if (!index && !editorFiltered && Valid(item.packageName)) {
-                    const auto root = Text(item.packageName);
-                    if (root.starts_with("/") && root != parts.back()) parts.push_back(root);
+                if (!editorFiltered && Valid(item.packageName)) {
+                    auto root = Text(item.packageName);
+                    if (root.starts_with("/")) {
+                        if (!explicitRoot.empty() && explicitRoot != root) return {};
+                        explicitRoot = std::move(root);
+                        if (!index && explicitRoot != parts.back()) parts.push_back(explicitRoot);
+                    }
                 }
             } else {
                 const auto& item = exports[static_cast<std::size_t>(index - 1)];
@@ -138,7 +149,8 @@ struct Tables {
                 if (!index && !ownPackage.empty()) parts.push_back(ownPackage);
             }
         }
-        if (index || parts.empty() || !parts.back().starts_with("/")) return {};
+        if (index || parts.empty() || !parts.back().starts_with("/") ||
+            (!explicitRoot.empty() && explicitRoot != parts.back())) return {};
         std::string result = parts.back();
         for (auto it = parts.rbegin() + 1; it != parts.rend(); ++it) {
             if (it->empty() || it->starts_with("/") || result.size() + it->size() + 1 > 4096) return {};

@@ -47,7 +47,11 @@ class FunctionReader {
     bool Name(std::string* out = nullptr) {
         package::Name name;
         if (!Read(name.index) || !Read(name.number) || !tables_.Valid(name)) return false;
-        if (out) *out = tables_.Text(name);
+        if (out) {
+            *out = tables_.Text(name);
+            for (char& ch : *out)
+                if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch + ('a' - 'A'));
+        }
         return true;
     }
     bool Index() {
@@ -68,16 +72,16 @@ class FunctionReader {
         for (std::int32_t n = 0; n < package::kMaxRecords; ++n) {
             std::string name, type;
             if (!Name(&name)) return false;
-            if (name == "None") return true;
+            if (name == "none") return true;
             std::int32_t size = 0, arrayIndex = 0;
             if (!Name(&type) || !Read(size) || size < 0 ||
                 !Read(arrayIndex) || arrayIndex < 0) return false;
-            if (type == "StructProperty") { if (!Name() || !Skip(16)) return false; }
-            else if (type == "BoolProperty") { if (!Skip(1)) return false; }
-            else if (type == "ByteProperty" || type == "EnumProperty" ||
-                     type == "ArrayProperty" || type == "SetProperty") {
+            if (type == "structproperty") { if (!Name() || !Skip(16)) return false; }
+            else if (type == "boolproperty") { if (!Skip(1)) return false; }
+            else if (type == "byteproperty" || type == "enumproperty" ||
+                     type == "arrayproperty" || type == "setproperty") {
                 if (!Name()) return false;
-            } else if (type == "MapProperty") { if (!Name() || !Name()) return false; }
+            } else if (type == "mapproperty") { if (!Name() || !Name()) return false; }
             if (!GuidFlag(false) || !Skip(static_cast<std::size_t>(size))) return false;
         }
         return false;
@@ -88,21 +92,21 @@ class FunctionReader {
         if (!Name(&type) || !Name() || !Skip(4 + 4 + 4 + 8 + 2) ||
             !Name() || !Skip(1)) return false;
         constexpr std::string_view plain[] = {
-            "Int8Property", "Int16Property", "IntProperty", "Int64Property",
-            "UInt16Property", "UInt32Property", "UInt64Property", "FloatProperty",
-            "DoubleProperty", "StrProperty", "NameProperty", "TextProperty"};
+            "Int8Property", "Int16Property", "intproperty", "Int64Property",
+            "UInt16Property", "UInt32Property", "UInt64Property", "floatproperty",
+            "doubleproperty", "strproperty", "nameproperty", "textproperty"};
         constexpr std::string_view oneIndex[] = {
-            "ObjectProperty", "WeakObjectProperty", "LazyObjectProperty", "SoftObjectProperty",
-            "InterfaceProperty", "StructProperty", "ByteProperty", "DelegateProperty",
-            "MulticastInlineDelegateProperty", "MulticastSparseDelegateProperty"};
+            "objectproperty", "weakobjectproperty", "lazyobjectproperty", "softobjectproperty",
+            "interfaceproperty", "structproperty", "byteproperty", "delegateproperty",
+            "multicastinlinedelegateproperty", "multicastsparsedelegateproperty"};
         for (auto s : plain) if (s == type) return true;
         for (auto s : oneIndex) if (s == type) return Index();
-        if (type == "ClassProperty" || type == "SoftClassProperty") return Index() && Index();
-        if (type == "BoolProperty") return Skip(6);
-        if (type == "FieldPathProperty") return Name();
-        if (type == "EnumProperty") return Index() && Property(depth + 1);
-        if (type == "ArrayProperty" || type == "SetProperty") return Property(depth + 1);
-        if (type == "MapProperty") return Property(depth + 1) && Property(depth + 1);
+        if (type == "classproperty" || type == "softclassproperty") return Index() && Index();
+        if (type == "boolproperty") return Skip(6);
+        if (type == "fieldpathproperty") return Name();
+        if (type == "enumproperty") return Index() && Property(depth + 1);
+        if (type == "arrayproperty" || type == "setproperty") return Property(depth + 1);
+        if (type == "mapproperty") return Property(depth + 1) && Property(depth + 1);
         return false;
     }
 public:

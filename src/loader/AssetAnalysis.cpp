@@ -213,10 +213,11 @@ std::string AnalyzeMintfixed(const mintfixed::LoadedContext& loaded,
                 const auto classes = blueprint::ClassPathCandidates(pak.packages, failure.targetClass, project);
                 if (!classes.empty()) {
                     auto& evidence = blueprintHits[mod.integrationOrder];
-                    evidence.mod = &mod;
                     for (const auto& classPackage : classes)
-                        if (eligible(classPackage, mod.integrationOrder))
+                        if (eligible(classPackage, mod.integrationOrder)) {
+                            evidence.mod = &mod;
                             evidence.classPackages[classPackage].insert(pak.member);
+                        }
                 }
             }
         }
@@ -295,7 +296,11 @@ std::string AnalyzeMintfixed(const mintfixed::LoadedContext& loaded,
             out << source << "provider         : " << SafeText(hit.mod->provider, 40) << "\n";
             out << source << "integration_order: " << hit.mod->integrationOrder << "\n";
             out << source << "archive          : " << SafeText(PathUtf8(hit.mod->archive.path), 1024) << "\n";
-            if (!hit.member.empty()) out << source << "zip_member       : " << SafeText(hit.member, 512) << "\n";
+            if (!hit.member.empty()) {
+                out << source << "zip_member       : " << SafeText(hit.member, 512) << "\n";
+                if (ownership.Find(key))
+                    out << source << "zip_member_evidence: source_index_only_not_verified_winner\n";
+            }
             if (!hit.mod->modioReference.empty()) out << source << "modio_url        : " << SafeText(hit.mod->modioReference, 512) << "\n";
         }
     }
@@ -755,7 +760,7 @@ parent or components. A grandparent reads "not_named_by_target_class" and the ve
 the export table's SuperIndex if such a report turns up.
 */
 std::string AnalyzePaks(const std::string& report, const fs::path& gameExe, const std::vector<fs::path>& extraPaks,
-                        const mintfixed::Context* context) {
+                        const mintfixed::Context* context, const mintfixed::LoadedOwnership& ownership) {
     constexpr std::size_t kMaxOverlaid = 20000, kMaxListed = 15;
     const auto project = ProjectName(gameExe);
     if (project.empty()) return {};
@@ -775,10 +780,22 @@ std::string AnalyzePaks(const std::string& report, const fs::path& gameExe, cons
     std::ostringstream out;
     const fs::path gamePak = shared::VanillaPakPath(gameExe);
     const auto paks = OtherPaks(gameExe, extraPaks);
-    const auto modLines = [&](const std::string& prefix, const std::string& package) {
+    const auto merged = shared::ProjectDir(gameExe) / "Content" / "Paks" / "mods_P.pak";
+    const auto modLines = [&](const std::string& prefix, const std::string& package,
+                              const fs::path& physicalPak) {
+        std::error_code ec;
+        // The optional manifest describes only mods_P.pak. Never attach its
+        // source names to vanilla or a different physical mod archive.
+        if (!fs::equivalent(physicalPak, merged, ec) || ec) return;
+        if (const auto* owner = ownership.Find(package)) {
+            out << prefix << "ownership   : " << owner->status << "\n";
+            if (owner->effectiveModOrder)
+                out << prefix << "mod[1]       : " << SafeText(ownership.sourceMods.at(*owner->effectiveModOrder).name) << "\n";
+            return;
+        }
         std::size_t index = 0;
         for (const auto& name : ModsShipping(context, package, project))
-            out << prefix << "mod[" << ++index << "]       : " << name << "\n";
+            out << prefix << "possible_source[" << ++index << "] : " << name << "\n";
     };
 
     if (missingFunction) {
@@ -846,7 +863,7 @@ std::string AnalyzePaks(const std::string& report, const fs::path& gameExe, cons
                 out << prefix << "evidence     : the game's copy names " << SafeText(failure.functionName, 128)
                     << ", the replacement does not\n";
                 out << prefix << "relation     : " << hit.relation << "\n";
-                modLines(prefix, hit.package);
+                modLines(prefix, hit.package, hit.pak);
             }
             out << "verdict                   : "
                 << (stale.empty() ? "no_stale_copy_found" : related ? "stale_copy" : "probable_stale_copy") << "\n";
@@ -876,7 +893,7 @@ std::string AnalyzePaks(const std::string& report, const fs::path& gameExe, cons
                     const auto prefix = label + "[" + std::to_string(i + 1) + "].";
                     out << prefix << "package      : " << SafeText(hits[i].package, 512) << "\n";
                     out << prefix << "pak          : " << SafeText(PathUtf8(hits[i].pak), 1024) << "\n";
-                    modLines(prefix, hits[i].package);
+                    modLines(prefix, hits[i].package, hits[i].pak);
                 }
             };
             list("child", children);
@@ -904,16 +921,25 @@ bool AppendTo(const fs::path& report, const fs::path& gameExe,
         return false;
     std::ifstream in(report, std::ios::binary);
     if (!in) return false;
-    std::string body((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    const auto reportSize = fs::file_size(report, ec);
+    if (ec || reportSize > kMaxReportBytes) return false;
+    std::string body(static_cast<std::size_t>(reportSize), '\0');
+    in.read(body.data(), static_cast<std::streamsize>(body.size()));
+    if (!in || in.peek() != std::char_traits<char>::eof()) return false;
     in.close();
     const bool needsMintfixed = body.find(kMintfixedMarker) == std::string::npos;
     std::string sections;
+    mintfixed::LoadedContext loaded;
+    mintfixed::LoadedOwnership ownership;
+    try {
+        loaded = mintfixed::Load(gameExe);
+        ownership = mintfixed::LoadOwnership(gameExe, loaded.valid ? &loaded.context : nullptr);
+    } catch (const std::exception&) {}
+    const auto* context = loaded.valid ? &loaded.context : nullptr;
     if (needsMintfixed) {
         // Older installations without mintfixed retain their original analysis unchanged.
-        const auto loaded = mintfixed::Load(gameExe);
         if (loaded.present) {
             try {
-                const auto ownership = mintfixed::LoadOwnership(gameExe, loaded.valid ? &loaded.context : nullptr);
                 sections += AnalyzeMintfixed(loaded, body, gameExe, ownership);
             }
             catch (const std::exception& e) {
@@ -925,16 +951,11 @@ bool AppendTo(const fs::path& report, const fs::path& gameExe,
     }
     // The pak comparison stands on its own: it runs with or without a mintfixed manifest, which only names the mods.
     if (body.find(kCompatMarker) == std::string::npos) {
-        mintfixed::LoadedContext loaded;
-        try { loaded = mintfixed::Load(gameExe); } catch (const std::exception&) {}
-        try { sections += AnalyzePaks(body, gameExe, extraPaks, loaded.present && loaded.valid ? &loaded.context : nullptr); }
+        try { sections += AnalyzePaks(body, gameExe, extraPaks, context, ownership); }
         catch (const std::exception&) {}
     }
     if (body.find(kSymbolsMarker) == std::string::npos) {
         try {
-            const auto loaded = mintfixed::Load(gameExe);
-            const auto* context = loaded.valid ? &loaded.context : nullptr;
-            const auto ownership = mintfixed::LoadOwnership(gameExe, context);
             sections += AnalyzeStaticSymbols(body, gameExe, extraPaks, ownership, context);
         } catch (const std::exception& e) {
             sections += "\n" + std::string(kSymbolsMarker) + "\nstatus : analysis_failed\nerror : " +
