@@ -547,5 +547,7 @@ archive; absent or unreadable payloads do not borrow bytes from other mods.
 The experimental bytecode module now ports AssetGen's UE4.27 walker with
 bounded operand reads, separate disk/runtime offsets and conservative direct
 assignment evidence. The cooked tagged-function envelope reader rejects
-unsupported layouts. These decoder APIs are not yet wired into crash ranking;
-real cooked DRG fixtures and full integration tests are still required.
+unsupported layouts. The post-exit report now lists bounded class-related assignment evidence
+from symbol-matching mod packages, separately from import/name rankings.
+It does not infer a runtime receiver or causal property value. Real cooked
+Blueprint fixtures and full integration tests are still required.

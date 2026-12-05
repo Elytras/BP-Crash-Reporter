@@ -118,7 +118,7 @@ class Walker {
     }
     static bool Terminator(std::uint8_t op) {
         switch (op) {
-        case 0x15: case 0x16: case 0x30: case 0x32: case 0x3a:
+        case 0x16: case 0x30: case 0x32: case 0x3a:
         case 0x3c: case 0x3e: case 0x40: case 0x53: case 0x66: return true;
         default: return false;
         }
