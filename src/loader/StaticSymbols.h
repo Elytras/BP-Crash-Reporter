@@ -8,6 +8,8 @@
 #include <cmath>
 #include <map>
 #include <regex>
+#include <set>
+#include <utility>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -17,6 +19,8 @@ namespace bpc::symbols {
 struct Symbol {
     std::string name;
     int relevance = 0;
+    std::set<std::string> identities; // lowercase package-qualified crash symbols
+    bool hasUnqualifiedEvidence = false;
 };
 
 inline char Fold(char c) {
@@ -32,22 +36,36 @@ inline std::vector<Symbol> FromReport(const std::string& report) {
     constexpr std::size_t kMaxSymbols = 24, kMaxLines = 150000;
     std::vector<Symbol> result;
     std::map<std::string, std::size_t> seen;
-    const auto add = [&](std::string name, int relevance) {
+    const auto add = [&](std::string name, int relevance, std::string identity = {}) {
         if (name.size() < 3 || name.size() > 128) return;
         auto key = Folded(name);
         if (key.starts_with("executeubergraph") || key.starts_with("callfunc_") ||
             key == "none" || key == "receivepreconstruct" || key == "preconstruct") return;
         if (const auto it = seen.find(key); it != seen.end()) {
-            result[it->second].relevance = (std::max)(result[it->second].relevance, relevance);
+            auto& symbol = result[it->second];
+            symbol.relevance = (std::max)(symbol.relevance, relevance);
+            if (identity.empty()) symbol.hasUnqualifiedEvidence = true;
+            else symbol.identities.insert(Folded(std::move(identity)));
         } else if (result.size() < 256) {
             seen.emplace(std::move(key), result.size());
-            result.push_back({std::move(name), relevance});
+            Symbol symbol;
+            symbol.name = std::move(name);
+            symbol.relevance = relevance;
+            symbol.hasUnqualifiedEvidence = identity.empty();
+            if (!identity.empty()) symbol.identities.insert(Folded(std::move(identity)));
+            result.push_back(std::move(symbol));
         }
     };
-    const std::regex frame(R"(^#[0-9]+\s+/(?:Game|Engine)/[A-Za-z0-9_./-]+\.([A-Za-z0-9_]+):([A-Za-z0-9_]+))");
-    const std::regex pending(R"(^callee\s*:\s*/(?:Game|Engine)/[A-Za-z0-9_./-]+\.([A-Za-z0-9_]+):([A-Za-z0-9_]+))");
+    const std::regex frame(R"(^#[0-9]+\s+(/(?:Game|Engine)/[A-Za-z0-9_./-]+\.[A-Za-z0-9_]+):([A-Za-z0-9_]+))");
+    const std::regex pending(R"(^callee\s*:\s*(/(?:Game|Engine)/[A-Za-z0-9_./-]+\.[A-Za-z0-9_]+):([A-Za-z0-9_]+))");
     const std::regex objectLocal(R"(^\s*(?:local|in|out|in/out|ret)\s+[^=]{1,256}=\s*([A-Za-z0-9_]+_C)')");
     const std::regex badReturn(R"(^\s*(?:local|in|out|in/out|ret)\s+CallFunc_([A-Za-z0-9_]+)_ReturnValue(?:_[0-9]+)?\s*=\s*0x[0-9a-fA-F]+\s+<bad>)");
+    const auto addFrame = [&](const std::smatch& m, int relevance) {
+        const auto owner = m[1].str();
+        const auto function = m[2].str();
+        add(owner.substr(owner.find_last_of('.') + 1), 1, owner);
+        add(function, relevance, owner + "." + function);
+    };
     bool inStack = false, inPending = false;
     std::size_t depth = 0, lines = 0;
     std::istringstream input(report);
@@ -62,15 +80,13 @@ inline std::vector<Symbol> FromReport(const std::string& report) {
         std::smatch m;
         if (inStack && std::regex_search(line, m, frame)) {
             if (++depth <= 8) {
-                add(m[1].str(), 1);
-                add(m[2].str(), depth <= 2 ? 2 : 1);
+                addFrame(m, depth <= 2 ? 2 : 1);
             }
         } else if (inStack && depth > 0 && depth <= 8) {
             if (std::regex_search(line, m, badReturn)) add(m[1].str(), 3);
             if (std::regex_search(line, m, objectLocal)) add(m[1].str(), 1);
         } else if (inPending && std::regex_search(line, m, pending)) {
-            add(m[1].str(), 1);
-            add(m[2].str(), 3);
+            addFrame(m, 3);
         }
     }
     std::stable_sort(result.begin(), result.end(), [](const Symbol& a, const Symbol& b) {
@@ -86,6 +102,7 @@ struct Match {
     Kind kind = Kind::NameMap;
     std::string identity;
     std::string type;
+    bool qualified = false;
 };
 inline const char* Label(Kind kind) {
     switch (kind) {
@@ -94,14 +111,17 @@ inline const char* Label(Kind kind) {
     default: return "name_map";
     }
 }
-inline double Strength(Kind kind) {
-    return kind == Kind::Import ? 3.0 : kind == Kind::Export ? 2.0 : 1.0;
+inline double Strength(const Match& match) {
+    if (match.kind == Kind::NameMap || match.type == "ambiguous") return 1.0;
+    const auto base = match.kind == Kind::Import ? 2.0 : 1.5;
+    return match.qualified ? base + 1.0 : base;
 }
 
 class Matcher {
     std::map<std::string, std::size_t> names_;
+    const std::vector<Symbol>& symbols_;
 public:
-    explicit Matcher(const std::vector<Symbol>& symbols) {
+    explicit Matcher(const std::vector<Symbol>& symbols) : symbols_(symbols) {
         for (std::size_t i = 0; i < symbols.size(); ++i)
             names_.emplace(Folded(symbols[i].name), i);
     }
@@ -112,15 +132,26 @@ public:
         const auto add = [&](const std::string& name, Kind kind, std::string identity, std::string type) {
             const auto wanted = names_.find(Folded(name));
             if (wanted == names_.end()) return;
-            auto [it, inserted] = best.try_emplace(wanted->second,
-                Match{wanted->second, kind, identity, type});
+            const auto& symbol = symbols_[wanted->second];
+            const bool qualified = kind != Kind::NameMap &&
+                                   symbol.identities.contains(Folded(identity));
+            // An explicitly qualified crash symbol must not gain import or
+            // export weight from an unrelated class with the same short name.
+            if (kind != Kind::NameMap && !qualified && !symbol.hasUnqualifiedEvidence) return;
+            Match candidate{wanted->second, kind, std::move(identity), std::move(type), qualified};
+            auto [it, inserted] = best.try_emplace(wanted->second, candidate);
             if (inserted) return;
-            if (Strength(kind) > Strength(it->second.kind))
-                it->second = {wanted->second, kind, std::move(identity), std::move(type)};
-            else if (kind == it->second.kind && kind != Kind::NameMap &&
-                     it->second.identity != identity) {
-                // Multiple distinct object identities share the crash's short
-                // symbol. Do not select one arbitrarily or score it twice.
+            // Keep the original kind/qualification when ambiguity is recorded
+            // so that a third matching identity cannot clear that ambiguity.
+            const auto priority = [](const Match& value) {
+                return value.kind == Kind::NameMap ? 0 :
+                    (value.qualified ? 4 : 0) + (value.kind == Kind::Import ? 2 : 1);
+            };
+            if (priority(candidate) > priority(it->second))
+                it->second = std::move(candidate);
+            else if (priority(candidate) == priority(it->second) &&
+                     candidate.kind != Kind::NameMap &&
+                     Folded(it->second.identity) != Folded(candidate.identity)) {
                 it->second.identity = "multiple_matching_identities";
                 it->second.type = "ambiguous";
             }

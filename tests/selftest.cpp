@@ -851,6 +851,21 @@ void TestPakCompatibility()
         return symbol.name == "GetVanityCategoryIcon" && symbol.relevance == 3;
     }));
     CHECK(symbols::Weight(1, 100, 1) > symbols::Weight(1, 100, 90));
+    if (tables) {
+        const auto matched = [&](const char* owner) {
+            const auto query = symbols::FromReport(std::string("--- blueprint call stack (1 frame) ---\n#0  ") +
+                owner + ":GetVanityCategoryIcon\n");
+            const symbols::Matcher matcher(query);
+            const auto hits = matcher.MatchTables(*tables, "/Game/Mod/BP_CustomCosmetics");
+            for (const auto& hit : hits)
+                if (query[hit.symbol].name == "GetVanityCategoryIcon") return hit;
+            return symbols::Match{};
+        };
+        const auto exact = matched("/Game/Data/BP_GameData.BP_GameData_C");
+        CHECK(exact.kind == symbols::Kind::Import && exact.qualified);
+        const auto unrelated = matched("/Game/Other/Unrelated.Unrelated_C");
+        CHECK(unrelated.kind == symbols::Kind::NameMap && !unrelated.qualified);
+    }
     const auto staticReport = analyse("static.txt", reportText.c_str());
     CHECK(has(staticReport, "--- static Blueprint symbol evidence"));
     CHECK(has(staticReport, "analysis.mode             : ue4_27_resource_maps"));
