@@ -1190,8 +1190,8 @@ void TestPakCompatibility()
         manifest["source_mods"] = json::array();
         manifest["packages"] = json::array();
         std::vector<PakFile> manyFiles;
-        for (int i = 0; i < 19; ++i) {
-            const bool isGenerated = i >= 12;
+        for (int i = 0; i < 25; ++i) {
+            const bool isGenerated = i >= 18;
             const auto name = "BP_Many" + std::to_string(i);
             const auto key = "fsd/content/mod/" + symbols::Folded(name);
             if (!isGenerated)
@@ -1216,21 +1216,48 @@ void TestPakCompatibility()
             {"byte_size", fs::file_size(merged)}, {"modified_unix_ms", manyMs.value_or(0ULL)}};
         { std::ofstream out(directory / "package_ownership.json"); out << manifest.dump(); }
         CHECK(mintfixed::LoadOwnership(exe).valid);
-        const auto full = analyse("static-all.txt", reportText.c_str());
+        const auto qualifiedReport = reportText +
+            "#2 /Game/Data/BP_GameData.BP_GameData_C:GetVanityCategoryIcon\n";
+        const auto full = analyse("static-all.txt", qualifiedReport.c_str());
         CHECK(!has(full, "static_mod_rank"));
-        CHECK(has(full, "symbol_match[12].package : "));
+        CHECK(has(full, "static_mod_evidence.resolved_import.total : 18"));
+        CHECK(has(full, "static_mod_evidence.resolved_import.omitted : 3"));
+        CHECK(!has(full, "static_mod_evidence.resolved_import[16].mod"));
+        CHECK(has(full, "symbol_match[15].package : "));
+        CHECK(!has(full, "symbol_match[16].package : "));
         CHECK(has(full, "generated_packages.total  : 7"));
         CHECK(has(full, "generated_match.omitted   : 2"));
         CHECK(!has(full, "generated_match[6].package : "));
-        CHECK(has(full, "write_scan.related_writes     : 57"));
-        CHECK(has(full, "static_write.total        : 24"));
-        CHECK(has(full, "static_write.omitted      : 9"));
+        CHECK(has(full, "write_scan.related_writes     : 75"));
+        CHECK(has(full, "static_write.total        : 36"));
+        CHECK(has(full, "static_write.omitted      : 21"));
         CHECK(has(full, "generated_write.total     : 14"));
         CHECK(has(full, "generated_write.omitted   : 6"));
         CHECK(has(full, "write_scan.listed_groups  : 15"));
         CHECK(has(full, "write_scan.generated_groups : 8"));
         CHECK(!has(full, "static_write[16].property"));
         CHECK(!has(full, "generated_write[9].property"));
+
+        // The general assignment budget is exhausted before the exact frame
+        // package (sorted last). Its independent frame pass must still map it.
+        fs::remove(directory / "package_ownership.json");
+        manyFiles.clear();
+        for (int i = 0; i < 513; ++i) {
+            const auto name = "AA_Match" + std::to_string(i);
+            manyFiles.push_back({name + ".uasset", writeHeader});
+            manyFiles.push_back({name + ".uexp", writePayload});
+        }
+        manyFiles.push_back({"ZZ_Frame.uasset", writeHeader});
+        manyFiles.push_back({"ZZ_Frame.uexp", writePayload});
+        WritePak(merged, "FSD/Content/Mod/", manyFiles);
+        const auto starvationReport = reportText +
+            "#2 /Game/Mod/ZZ_Frame.BP_CustomCosmetics_C:ConfigureCosmetics\n"
+            "     offset : 0x0000 / 0x0038   EX_LetObj\n";
+        const auto starved = analyse("static-frame-first.txt", starvationReport.c_str());
+        CHECK(has(starved, "write_scan.coverage       : capped\n"));
+        CHECK(has(starved, "write_scan.packages_attempted : 512"));
+        CHECK(has(starved, "frame_map.candidate_copies : 1"));
+        CHECK(has(starved, "frame_map[1].function      : /Game/mod/zz_frame.BP_CustomCosmetics_C.ConfigureCosmetics"));
     }
     // Static analysis is opt-in. A zero budget is a deterministic deadline test.
     const auto disabled = temp / "disabled.txt";

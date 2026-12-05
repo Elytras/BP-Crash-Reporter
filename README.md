@@ -277,8 +277,10 @@ verdict                   : stale_copy
   `parent_package_not_installed`: the mod that provides it is missing, or older than that class.
 
 It reads v10/v11 paks with stored or zlib entries, which covers the game's pak on UE 4.25-4.27 and MINT's.
-With a mintfixed `crash_context.json` beside the reporter each package also lists the mods that ship it;
-without one the pak is the answer.
+With a Mintfixed `crash_context.json` beside the reporter, each package can also list possible source
+mods. A validated `package_ownership.json` annotates the effective source or per-file providers
+(including mixed packages and generated inputs), suppressing only explicitly discarded contributions.
+Without these optional files the physical PAK is the available source evidence.
 
 ### bitfix patches
 
@@ -567,7 +569,7 @@ The experimental bytecode module now ports AssetGen's UE4.27 walker with
 bounded operand reads, separate disk/runtime offsets and conservative direct
 assignment evidence. The cooked tagged-function envelope reader rejects
 unsupported layouts. The post-exit report now lists bounded class-related assignment evidence
-from symbol-matching mod packages, separately from import/name rankings.
+from symbol-matching mod packages, separately from import/export evidence.
 It does not infer a runtime receiver or causal property value. Repeated writes
 in the same physical PAK, package, function, declaring field and receiver
 category are grouped with their occurrence count and earliest offset. Explicit
