@@ -488,8 +488,11 @@ std::string AnalyzeStaticSymbols(const std::string& report, const fs::path& game
     const auto started = std::chrono::steady_clock::now();
     const auto deadline = started + (std::max)(std::chrono::milliseconds::zero(),
         (std::min)(budget, std::chrono::milliseconds(5000)));
-    bool forcedTimeout = false;
-    const auto timeExpired = [&]() { return forcedTimeout || shared::Expired(deadline); };
+    bool forcedTimeout = false, deadlineObserved = false;
+    const auto timeExpired = [&]() {
+        deadlineObserved = deadlineObserved || forcedTimeout || shared::Expired(deadline);
+        return deadlineObserved;
+    };
     const auto timedOut = [&]() {
         return "\n" + std::string(kSymbolsMarker) + "\nanalysis.coverage         : capped_time\n"
             "frame_map.coverage        : capped_time\nwrite_scan.coverage       : capped_time\n"
@@ -507,6 +510,7 @@ std::string AnalyzeStaticSymbols(const std::string& report, const fs::path& game
     const symbols::Matcher matcher(sought);
     const auto merged = shared::ProjectDir(gameExe) / "Content" / "Paks" / "mods_P.pak";
     auto paks = OtherPaks(gameExe, extraPaks, deadline);
+    if (timeExpired()) return timedOut();
     std::sort(paks.begin(), paks.end());
     struct Hit {
         fs::path pak;
@@ -722,7 +726,7 @@ std::string AnalyzeStaticSymbols(const std::string& report, const fs::path& game
         if (!localMappings.empty()) frameStamps.emplace(path, *before);
         for (auto& mapping : localMappings) frameMappings.push_back(std::move(mapping));
     }
-    frameTimedOut = !frameKeys.empty() && timeExpired();
+    frameTimedOut = !frameKeys.empty() && deadlineObserved;
     if (frameTimedOut) frameCapped = true;
 
     for (const auto& path : paks) {
@@ -874,7 +878,7 @@ std::string AnalyzeStaticSymbols(const std::string& report, const fs::path& game
     }
     // Freeze scan coverage once. Formatting and resolving already collected
     // evidence must not consume the scan deadline or change its result.
-    const bool scanTimedOut = timeExpired();
+    const bool scanTimedOut = deadlineObserved;
     const bool partialHeaders = skipped || changedPaks || inspected != attempted;
     const char* headerCoverage = scanTimedOut ? "capped_time" : capped ? "capped" :
         partialHeaders ? "partial" : "discovered_paks";
@@ -1348,17 +1352,31 @@ std::string AnalyzePaks(const std::string& report, const fs::path& gameExe, cons
 bool AppendTo(const fs::path& report, const fs::path& gameExe,
               const std::vector<fs::path>& extraPaks, bool staticAnalysis,
               std::chrono::milliseconds staticBudget, const ScanHooks* hooks) {
+    // Bitfix is independent of the bounded asset-analysis reader and its
+    // writes. Attempt it on every asset-analysis failure, just as on the
+    // normal path, without claiming that the failed analysis succeeded.
+    const auto assetFailure = [&]() {
+        (void)bpc::bitfix::AppendTo(report, gameExe);
+        return false;
+    };
     std::error_code ec;
     if (!fs::is_regular_file(report, ec) || fs::file_size(report, ec) > kMaxReportBytes || ec)
-        return false;
-    std::ifstream in(report, std::ios::binary);
-    if (!in) return false;
-    const auto reportSize = fs::file_size(report, ec);
-    if (ec || reportSize > kMaxReportBytes) return false;
-    std::string body(static_cast<std::size_t>(reportSize), '\0');
-    in.read(body.data(), static_cast<std::streamsize>(body.size()));
-    if (!in || in.peek() != std::char_traits<char>::eof()) return false;
-    in.close();
+        return assetFailure();
+    std::string body;
+    {
+        std::ifstream in(report, std::ios::binary);
+        if (!in) return assetFailure();
+        const auto reportSize = fs::file_size(report, ec);
+        if (ec || reportSize > kMaxReportBytes) {
+            in.close();
+            return assetFailure();
+        }
+        body.resize(static_cast<std::size_t>(reportSize));
+        in.read(body.data(), static_cast<std::streamsize>(body.size()));
+        const bool complete = in && in.peek() == std::char_traits<char>::eof() && !in.bad();
+        in.close();
+        if (!complete) return assetFailure();
+    }
     const bool needsMintfixed = body.find(kMintfixedMarker) == std::string::npos;
     std::string sections;
     mintfixed::LoadedContext loaded;
@@ -1396,7 +1414,7 @@ bool AppendTo(const fs::path& report, const fs::path& gameExe,
         return static_cast<bool>(out);
     };
     const bool appended = !sections.empty();
-    if (!append(sections)) return false;
+    if (!append(sections)) return assetFailure();
     sections.clear();
     // Preserve the historical section order, even when static analysis is off.
     const bool bitfixOk = bpc::bitfix::AppendTo(report, gameExe);

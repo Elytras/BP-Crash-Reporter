@@ -1316,6 +1316,30 @@ void TestPakCompatibility()
             const std::string result((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
             checkOrder(result, false);
         }
+        // Bitfix must still run when the bounded asset reader refuses a
+        // report, regardless of the experimental setting. Repeating triage
+        // must not append a second Bitfix section.
+        for (const bool enabled : {false, true}) {
+            const auto oversized = temp / (enabled ? "large-static-on.txt" : "large-static-off.txt");
+            {
+                std::ofstream out(oversized, std::ios::binary);
+                out << legacyReport("BP_Mixed_C");
+                const std::string padding(1023, 'x');
+                for (int i = 0; i < 16 * 1024 + 1; ++i) out << padding << '\n';
+            }
+            CHECK(triage::AppendTo(oversized, exe, {}, enabled));
+            CHECK(triage::AppendTo(oversized, exe, {}, enabled));
+            std::ifstream in(oversized, std::ios::binary);
+            const std::string result((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            const auto bitfix = result.find("--- bitfix patches");
+            CHECK(bitfix != std::string::npos);
+            if (bitfix != std::string::npos)
+                CHECK(result.find("--- bitfix patches", bitfix + 1) == std::string::npos);
+            CHECK(has(result, "observed: cap/1 wrote 1 of the 16 bytes"));
+            CHECK(!has(result, "--- mintfixed mod attribution"));
+            CHECK(!has(result, "--- blueprint compatibility"));
+            CHECK(!has(result, "--- static Blueprint symbol evidence"));
+        }
         fs::remove(exe.parent_path() / "bitfix.txt");
 
         // Deterministically expire the scan after the first merged header
