@@ -541,3 +541,5 @@ The package reader also exposes typed UFunction export discovery and bounded
 payload views for inline and split `.uasset`/`.uexp` layouts. These are
 preparatory interfaces for a future bytecode decoder, not a bytecode parser.
 They do not yet extract the UStruct script stream or report property writes.
+The PAK adapter resolves the header and export sidecar within the same physical
+archive; absent or unreadable payloads do not borrow bytes from other mods.

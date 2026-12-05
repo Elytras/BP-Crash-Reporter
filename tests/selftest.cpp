@@ -33,6 +33,7 @@ name pool is enough to catch that.
 #include "../src/loader/AnalysisCommon.h"
 #include "../src/loader/PakContent.h"
 #include "../src/loader/StaticSymbols.h"
+#include "../src/loader/FunctionPackage.h"
 #include <nlohmann/json.hpp>
 
 using namespace bpc;
@@ -777,11 +778,16 @@ void TestPakCompatibility()
 
     // Real-shaped UE4.27 resource maps; the old name-only compatibility
     // fixtures above intentionally do not constitute valid package summaries.
-    const auto cooked = [](bool importFunction, const std::string& symbol, bool badOuter = false) {
+    const auto cooked = [](bool importFunction, const std::string& symbol, bool badOuter = false,
+                           bool functionExport = false) {
         std::vector<std::string> map{
             "None", "/Script/CoreUObject", "Package", "/Game/Data/BP_GameData",
             "BlueprintGeneratedClass", "BP_GameData_C", "Function", symbol, "BP_CustomCosmetics_C"
         };
+        if (functionExport) {
+            map.emplace_back("Class");
+            map.emplace_back("ConfigureCosmetics");
+        }
         std::string body;
         const auto i32 = [&](std::int32_t v) { Put<std::int32_t>(body, v); };
         const auto fn = [&](std::int32_t v) { i32(v); i32(0); };
@@ -796,8 +802,9 @@ void TestPakCompatibility()
         i32(static_cast<std::int32_t>(map.size()));
         const auto namesAt = body.size(); i32(0);
         i32(0); i32(0); // gatherable text
-        i32(1); const auto exportsAt = body.size(); i32(0);
-        i32(importFunction ? 3 : 2);
+        i32(functionExport ? 2 : 1); const auto exportsAt = body.size(); i32(0);
+        const auto baseImports = importFunction ? 3 : 2;
+        i32(baseImports + (functionExport ? 2 : 0));
         const auto importsAt = body.size(); i32(0);
         i32(0); i32(0); i32(0); i32(0); i32(0); // depends, soft refs, searchable, thumbnail
         body.append(64, '\0'); // remaining summary fields not used by this reader
@@ -810,10 +817,21 @@ void TestPakCompatibility()
         fn(1); fn(2); i32(0); fn(3); // package
         fn(1); fn(4); i32(-1); fn(5); // class
         if (importFunction) { fn(1); fn(6); i32(badOuter ? -99 : -2); fn(7); }
+        if (functionExport) {
+            fn(1); fn(2); i32(0); fn(1);
+            fn(1); fn(9); i32(-baseImports - 1); fn(6);
+        }
         fix(exportsAt, static_cast<std::int32_t>(body.size()));
         i32(-2); i32(0); i32(0); i32(0); fn(8); i32(0);
         Put<std::int64_t>(body, 0); Put<std::int64_t>(body, 0);
         body.append(60, '\0');
+        if (functionExport) {
+            i32(-baseImports - 2); i32(0); i32(0); i32(1); fn(10); i32(0);
+            Put<std::int64_t>(body, 3);
+            // After this int64 offset, 60 bytes remain in the export map.
+            Put<std::int64_t>(body, static_cast<std::int64_t>(body.size() + 8 + 60 + 2));
+            body.append(60, '\0');
+        }
         fix(headerAt, static_cast<std::int32_t>(body.size()));
         return body;
     };
@@ -872,6 +890,40 @@ void TestPakCompatibility()
             functionTables.exports.back().serialOffset = 1;
             CHECK(!package::FunctionPayload(functionTables, functions[0], asset, std::nullopt));
         }
+    }
+    // Exercise the real PAK reader and serialized export table together.
+    // These fixtures are outside the game's scanned PAK directory.
+    {
+        const auto header = cooked(true, "GetVanityCategoryIcon", false, true);
+        const std::string folder = "FSD/Content/Mod/";
+        const std::string file = "fsd/content/mod/bp_test.uasset";
+        const std::string ownPackage = "/Game/Mod/BP_Test";
+        const auto splitPak = temp / "split-fixture.pak";
+        WritePak(splitPak, folder, {{"BP_Test.uasset", header, true}, {"BP_Test.uexp", "xxABCtail", true}});
+        pak::Reader splitReader(splitPak);
+        const auto split = package::LoadFunctions(splitReader, file, ownPackage);
+        CHECK(split.status == package::FunctionPackageStatus::Ready);
+        CHECK(split.functions.size() == 1);
+        auto body = split.Payload(0);
+        CHECK(body && std::string(body->begin(), body->end()) == "ABC");
+        CHECK(!split.Payload(1));
+        const auto inlinePak = temp / "inline-fixture.pak";
+        WritePak(inlinePak, folder, {{"BP_Test.uasset", header + "xxABCtail"}});
+        pak::Reader inlineReader(inlinePak);
+        const auto inlineAsset = package::LoadFunctions(inlineReader, file, ownPackage);
+        body = inlineAsset.Payload(0);
+        CHECK(body && std::string(body->begin(), body->end()) == "ABC");
+        const auto missingPak = temp / "missing-fixture.pak";
+        WritePak(missingPak, folder, {{"BP_Test.uasset", header}});
+        pak::Reader missingReader(missingPak);
+        const auto missing = package::LoadFunctions(missingReader, file, ownPackage);
+        CHECK(!missing.Payload(0)); // cannot borrow the other PAK's sidecar
+        const auto emptyPak = temp / "empty-fixture.pak";
+        WritePak(emptyPak, folder, {{"BP_Test.uasset", header}, {"BP_Test.uexp", ""}});
+        pak::Reader emptyReader(emptyPak);
+        const auto empty = package::LoadFunctions(emptyReader, file, ownPackage);
+        CHECK(empty.status == package::FunctionPackageStatus::UnreadableSidecar);
+        CHECK(!empty.Payload(0));
     }
     CHECK(!package::Parse(bytesOf(cooked(true, "GetVanityCategoryIcon", true))));
     CHECK(!package::Parse(bytesOf(validPackage.substr(0, validPackage.size() - 1))));
