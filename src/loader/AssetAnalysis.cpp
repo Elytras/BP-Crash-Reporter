@@ -465,7 +465,9 @@ std::string AnalyzeStaticSymbols(const std::string& report, const fs::path& game
     std::size_t writePackages = 0, writePackagesSkipped = 0, functionAttempts = 0,
                 scriptsDecoded = 0, scriptsUnavailable = 0, writeBytes = 0, writeCount = 0;
     bool writeCapped = false;
-    std::size_t tableHits = 0, tableMisses = 0, scanHits = 0, savedArchives = 0;
+    std::size_t tableHits = 0, tableMisses = 0, scanHits = 0, savedArchives = 0,
+                uncachedPaks = 0, changedPaks = 0;
+    std::uint64_t fingerprintIO = cache::kMaxFingerprintIO;
     const auto cacheDirectory = gameExe.parent_path() / "bpcrash-analysis-cache";
     const auto ownerCorrelation = [&](const std::string& owner) -> std::string {
         const auto qualified = symbols::Folded(owner);
@@ -496,11 +498,15 @@ std::string AnalyzeStaticSymbols(const std::string& report, const fs::path& game
         ++paksRead;
         // Capture the fingerprint before opening the PAK reader, not after.
         // Save rechecks it so a replaced archive cannot seed the cache.
-        cache::Archive archive(cacheDirectory, path);
+        cache::Archive archive(cacheDirectory, path, &fingerprintIO);
+        if (!archive.Enabled()) ++uncachedPaks;
         pak::Reader reader(path);
         if (!reader.Ok()) { ++skipped; continue; }
         std::error_code ec;
         const bool isMerged = fs::equivalent(path, merged, ec) && !ec;
+        const auto hitStart = hits.size(), writeStart = writes.size();
+        const auto inspectedStart = inspected, decodedStart = scriptsDecoded;
+        const auto writeCountStart = writeCount;
         std::vector<std::string> headers;
         for (const auto& [file, entry] : reader.Files())
             if (file.ends_with(".uasset") || file.ends_with(".umap")) headers.push_back(file);
@@ -621,7 +627,10 @@ std::string AnalyzeStaticSymbols(const std::string& report, const fs::path& game
                     collect(assignment, path, key, isMerged);
                     if (completed.writes.size() < cache::kMaxWrites && cacheable)
                         completed.writes.push_back(std::move(assignment));
-                    else cacheable = false;
+                    else {
+                        cacheable = false;
+                        completed.writes.clear();
+                    }
                 }
             }
             // Never cache a partial or unavailable scan as a complete one.
@@ -633,7 +642,19 @@ std::string AnalyzeStaticSymbols(const std::string& report, const fs::path& game
                 archive.Put(file, *entry);
             }
         }
-        if (archive.Save()) ++savedArchives;
+        if (!archive.Verify()) {
+            // Do not mix evidence from two installations, or leave
+            // discarded names in the corpus rarity denominator.
+            ++changedPaks;
+            for (std::size_t i = hitStart; i < hits.size(); ++i)
+                for (const auto& match : hits[i].matches) --frequencies[match.symbol];
+            hits.resize(hitStart);
+            writes.resize(writeStart);
+            writeCount = writeCountStart;
+            inspected = inspectedStart;
+            scriptsUnavailable += scriptsDecoded - decodedStart;
+            scriptsDecoded = decodedStart;
+        } else if (archive.Save()) ++savedArchives;
     }
     for (auto& hit : hits)
         for (const auto& match : hit.matches)
@@ -656,6 +677,9 @@ std::string AnalyzeStaticSymbols(const std::string& report, const fs::path& game
     out << "cache.table_misses        : " << tableMisses << "\n";
     out << "cache.write_scan_hits     : " << scanHits << "\n";
     out << "cache.archives_saved      : " << savedArchives << "\n";
+    out << "cache.bypassed_paks       : " << uncachedPaks << "\n";
+    out << "cache.fingerprint_io_budget_used : " << cache::kMaxFingerprintIO - fingerprintIO << "\n";
+    out << "analysis.paks_changed_or_unverified : " << changedPaks << "\n";
     out << "analysis.headers_not_parsed : " << attempted - inspected << "\n";
     out << "analysis.ownership        : " << (ownership.valid ? "verified_current_installation" :
         ownership.stale ? "stale" : ownership.present ? "invalid" : "unavailable") << "\n";
@@ -700,7 +724,7 @@ std::string AnalyzeStaticSymbols(const std::string& report, const fs::path& game
         "potential_static_relationships") << "\n";
     out << "write_scan.scope          : functions_in_symbol_matching_packages\n";
     out << "write_scan.coverage       : " << (writeCapped || capped ? "capped" :
-        writePackagesSkipped || scriptsUnavailable || skipped || inspected != attempted ? "partial" : "inspected_candidates") << "\n";
+        writePackagesSkipped || scriptsUnavailable || skipped || changedPaks || inspected != attempted ? "partial" : "inspected_candidates") << "\n";
     out << "write_scan.packages_attempted : " << writePackages << "\n";
     out << "write_scan.packages_skipped   : " << writePackagesSkipped << "\n";
     out << "write_scan.functions_attempted: " << functionAttempts << "\n";

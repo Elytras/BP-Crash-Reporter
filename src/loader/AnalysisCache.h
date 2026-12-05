@@ -15,10 +15,12 @@
 
 namespace bpc::cache {
 namespace fs = std::filesystem;
-constexpr std::uint32_t kVersion = 1; // bump whenever parser/evidence semantics change
+constexpr std::uint32_t kVersion = 2; // bump whenever parser/evidence semantics change
 constexpr std::size_t kMaxFile = 24 * 1024 * 1024, kMaxTotal = 128 * 1024 * 1024;
 constexpr std::size_t kMaxEntries = 20000, kMaxWrites = 4096;
 constexpr std::size_t kMaxHeader = 64 * 1024 * 1024, kMaxWork = 128 * 1024 * 1024;
+constexpr std::uint64_t kMaxFingerprintPak = 1024ull * 1024 * 1024;
+constexpr std::uint64_t kMaxFingerprintIO = 4ull * 1024 * 1024 * 1024;
 
 inline std::uint64_t Hash(std::span<const char> bytes, std::uint64_t h = 14695981039346656037ull) {
     for (unsigned char ch : bytes) { h ^= ch; h *= 1099511628211ull; }
@@ -31,15 +33,15 @@ inline std::string Hex(std::uint64_t value) {
 }
 struct Stamp {
     std::string path;
-    std::uint64_t size = 0, sample = 0;
+    std::uint64_t size = 0, contentHash = 0;
     std::int64_t modified = 0;
     bool operator==(const Stamp&) const = default;
 };
 
-// Path, size, native file-clock ticks and first/last 64 KiB. This detects
-// ordinary replacements, not adversarial edits preserving all these values.
-// Recheck before publication; failure disables reuse for this archive.
-inline std::optional<Stamp> Fingerprint(const fs::path& input) {
+// Cheap metadata for uncached archives. Full cache identity additionally
+// hashes the complete PAK, not just its prefix and footer. The hash is for
+// accidental change detection, not authentication of malicious content.
+inline std::optional<Stamp> Metadata(const fs::path& input) {
     std::error_code ec;
     auto path = fs::canonical(input, ec);
     if (ec || !fs::is_regular_file(path, ec) || ec) return std::nullopt;
@@ -49,28 +51,30 @@ inline std::optional<Stamp> Fingerprint(const fs::path& input) {
     if (ec) return std::nullopt;
     auto name = shared::PathUtf8(path);
     if (name.empty() || name.size() > 4096) return std::nullopt;
-    std::ifstream in(path, std::ios::binary);
+    return Stamp{std::move(name), static_cast<std::uint64_t>(size), 0,
+                 static_cast<std::int64_t>(time.time_since_epoch().count())};
+}
+
+inline std::optional<Stamp> Fingerprint(const fs::path& input) {
+    auto before = Metadata(input);
+    if (!before || before->size > kMaxFingerprintPak) return std::nullopt;
+    std::ifstream in(input, std::ios::binary);
     if (!in) return std::nullopt;
-    const auto n = static_cast<std::size_t>((std::min)(size, std::uintmax_t{65536}));
-    std::vector<char> buffer(n);
+    std::vector<char> buffer(256 * 1024);
     auto h = Hash({});
-    if (n) {
+    auto remaining = before->size;
+    while (remaining) {
+        const auto n = static_cast<std::size_t>((std::min)(remaining,
+            static_cast<std::uint64_t>(buffer.size())));
         in.read(buffer.data(), static_cast<std::streamsize>(n));
         if (!in) return std::nullopt;
-        h = Hash(buffer, h);
-        if (size > n) {
-            in.seekg(static_cast<std::streamoff>(size - n));
-            in.read(buffer.data(), static_cast<std::streamsize>(n));
-            if (!in) return std::nullopt;
-            h = Hash(buffer, h);
-        }
+        h = Hash(std::span<const char>(buffer).first(n), h);
+        remaining -= n;
     }
-    const auto afterSize = fs::file_size(path, ec);
-    if (ec || afterSize != size) return std::nullopt;
-    const auto afterTime = fs::last_write_time(path, ec);
-    if (ec || afterTime != time) return std::nullopt;
-    return Stamp{std::move(name), static_cast<std::uint64_t>(size), h,
-                 static_cast<std::int64_t>(time.time_since_epoch().count())};
+    if (in.peek() != std::char_traits<char>::eof() || Metadata(input) != before)
+        return std::nullopt;
+    before->contentHash = h;
+    return before;
 }
 
 struct Assignment {
@@ -279,16 +283,29 @@ inline void Prune(const fs::path& directory, const fs::path& keep) {
 
 class Archive {
     fs::path source_, directory_, target_;
-    std::optional<Stamp> stamp_;
+    std::optional<Stamp> metadata_, stamp_;
     std::map<std::string, std::vector<char>> records_;
     std::size_t used_ = 0;
     bool dirty_ = false;
+    bool verified_ = false, stable_ = false;
 public:
-    Archive(const fs::path& directory, const fs::path& source)
+    // Reserve both fingerprint passes up front. Oversized PAKs and archives
+    // beyond the report's aggregate IO budget are analysed without caching.
+    Archive(const fs::path& directory, const fs::path& source,
+            std::uint64_t* remainingFingerprintIO = nullptr)
         : source_(source), directory_(directory) {
         try {
+            metadata_ = Metadata(source);
+            if (!metadata_ || metadata_->size > kMaxFingerprintPak) return;
+            if (remainingFingerprintIO) {
+                if (metadata_->size > *remainingFingerprintIO / 2) return;
+                *remainingFingerprintIO -= metadata_->size * 2;
+            }
             stamp_ = Fingerprint(source);
             if (!stamp_) return;
+            auto current = *stamp_;
+            current.contentHash = 0;
+            if (current != *metadata_) { stamp_.reset(); return; }
             target_ = directory / ("bpc-" + Hex(Hash({stamp_->path.data(), stamp_->path.size()})) + ".bin");
             std::error_code ec;
             if (!fs::is_directory(fs::symlink_status(directory_, ec)) || ec) return;
@@ -321,6 +338,19 @@ public:
             records_ = std::move(records); used_ = used;
         } catch (const std::exception&) { records_.clear(); used_ = 0; stamp_.reset(); }
     }
+    bool Enabled() const { return stamp_.has_value(); }
+
+    // Called after the last PAK read even on a fully warm cache. If the
+    // archive changed, the caller must discard all evidence from this PAK.
+    // No persistent data from the unstable snapshot may be published.
+    bool Verify() {
+        try {
+            stable_ = metadata_ && Metadata(source_) == metadata_;
+            if (stable_ && stamp_) stable_ = Fingerprint(source_) == stamp_;
+        } catch (const std::exception&) { stable_ = false; }
+        verified_ = true;
+        return stable_;
+    }
     std::optional<Entry> Find(const std::string& file) const {
         try {
             const auto it = records_.find(file);
@@ -335,21 +365,23 @@ public:
             const auto found = records_.find(file);
             const auto old = found == records_.end() ? 0 : file.size() + found->second.size() + 8;
             const auto next = file.size() + data.size() + 8;
-            if ((found == records_.end() && records_.size() >= kMaxEntries) ||
-                next > kMaxFile - 8192 - (used_ - old)) return;
+            constexpr auto capacity = kMaxFile - 8192;
+            if (old > used_ || used_ - old > capacity ||
+                (found == records_.end() && records_.size() >= kMaxEntries) ||
+                next > capacity - (used_ - old)) return;
             if (found != records_.end() && found->second == data) return;
             records_.insert_or_assign(file, std::move(data)); used_ = used_ - old + next; dirty_ = true;
         } catch (const std::exception&) {}
     }
     bool Save() {
         try {
-            if (!stamp_ || !dirty_ || Fingerprint(source_) != stamp_) return false;
+            if (!stamp_ || !dirty_ || (!verified_ && !Verify()) || !stable_) return false;
             std::error_code ec;
             fs::create_directories(directory_, ec);
             if (ec || !fs::is_directory(fs::symlink_status(directory_, ec)) || ec) return false;
             Encoder e;
             e.Int<std::uint32_t>(0x43415042u); e.Int(kVersion);
-            e.Text(stamp_->path); e.Int(stamp_->size); e.Int(stamp_->sample); e.Int(stamp_->modified);
+            e.Text(stamp_->path); e.Int(stamp_->size); e.Int(stamp_->contentHash); e.Int(stamp_->modified);
             e.Int(static_cast<std::uint32_t>(records_.size()));
             for (const auto& [key, record] : records_) {
                 e.Text(key); e.Int(static_cast<std::uint32_t>(record.size())); e.Raw(record);
@@ -370,7 +402,10 @@ public:
                 out.close();
                 if (!out) return false;
             }
-            if (Fingerprint(source_) != stamp_) return false;
+            // The cache describes the already verified snapshot. If the
+            // PAK changed while the temp file was written, skip publication.
+            // A same-metadata change will also fail the next full hash.
+            if (Metadata(source_) != metadata_) return false;
             fs::rename(temp, target_, ec);
             if (ec) return false;
             dirty_ = false;
