@@ -11,6 +11,7 @@
 #include <regex>
 #include <set>
 #include <utility>
+#include <tuple>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -207,6 +208,10 @@ public:
                                    const std::string& ownPackage,
                                    shared::Deadline deadline = shared::NoDeadline) const {
         std::map<std::size_t, Match> best;
+        // Keep distinct qualified identities and kinds. A short-name
+        // collision between two known frame identities is not uncertainty.
+        std::map<std::tuple<std::size_t, Kind, std::string>, Match> exact;
+        std::set<std::size_t> exactSymbols;
         const auto add = [&](const std::string& name, Kind kind, std::string identity, std::string type) {
             const auto wanted = names_.find(Folded(name));
             if (wanted == names_.end()) return;
@@ -217,6 +222,12 @@ public:
             // export weight from an unrelated class with the same short name.
             if (kind != Kind::NameMap && !qualified && !symbol.hasUnqualifiedEvidence) return;
             Match candidate{wanted->second, kind, std::move(identity), std::move(type), qualified};
+            if (qualified) {
+                auto key = std::make_tuple(candidate.symbol, candidate.kind, Folded(candidate.identity));
+                exact.try_emplace(std::move(key), std::move(candidate));
+                exactSymbols.insert(wanted->second);
+                return;
+            }
             auto [it, inserted] = best.try_emplace(wanted->second, candidate);
             if (inserted) return;
             // Keep the original kind/qualification when ambiguity is recorded
@@ -258,7 +269,12 @@ public:
                 add(name, Kind::Export, identity, tables.Identity(item.classIndex, ownPackage));
         }
         std::vector<Match> result;
-        for (auto& [index, match] : best) result.push_back(std::move(match));
+        for (auto& [index, match] : best)
+            if (!exactSymbols.contains(index)) result.push_back(std::move(match));
+        for (auto& [key, match] : exact) result.push_back(std::move(match));
+        std::stable_sort(result.begin(), result.end(), [](const auto& a, const auto& b) {
+            return a.symbol < b.symbol;
+        });
         return result;
     }
 };
