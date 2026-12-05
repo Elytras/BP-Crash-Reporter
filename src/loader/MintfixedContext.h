@@ -80,6 +80,14 @@ struct PackageOwner {
     std::optional<std::uint64_t> effectiveModOrder;
     std::map<std::string, FileOwner> files;
 
+    // Per-file output already describes these sources (or their explicit
+    // exclusion). Do not repeat them in a package-level source-index list.
+    bool RecordedSource(std::uint64_t order) const {
+        for (const auto& [path, file] : files)
+            if (file.effectiveModOrder == order || file.candidates.contains(order)) return true;
+        return false;
+    }
+
     // Suppress a source only when every recorded contribution from it
     // was explicitly discarded. Absence of a record is not negative evidence.
     bool PossibleSource(std::uint64_t order) const {

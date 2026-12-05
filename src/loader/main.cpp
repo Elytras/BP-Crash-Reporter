@@ -29,6 +29,7 @@ needs the game gone, so --once, which has left by then, does not do it;
 does the same by hand.
 
 	bpcrash.cfg:  paks = D:\more\paks;E:\other    (optional) folders searched besides the game's own
+	bpcrash.cfg:  static_analysis = 1             (optional, off by default; 5 s scan budget)
 */
 
 #include <cstdio>

@@ -1,6 +1,5 @@
 #include "Triage.h"
 #include "AssetAnalysis.h"
-#include "Bitfix.h"
 #include "AnalysisCommon.h"
 #include "ReportSelection.h"
 
@@ -326,8 +325,7 @@ namespace bpc::triage
             out.flush();
             if (!out) return false;
         }
-        // Flush the existing bitfix section before optional static analysis.
-        (void)bpc::bitfix::AppendTo(report, gameExe);
+        // Asset analysis flushes the legacy sections, then bitfix, then static evidence.
         (void)bpc::analysis::AppendTo(report, gameExe, extraPaks, staticAnalysis, staticBudget);
         return true;
     }

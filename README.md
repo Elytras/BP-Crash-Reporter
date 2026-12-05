@@ -524,9 +524,10 @@ Opt in with `static_analysis = 1` in the `bpcrash.cfg` beside the loader.
 It is off by default, including manual `--triage`. The loader writes and
 flushes the original load-triage, Mintfixed, compatibility and bitfix
 sections before the experimental pass. The static pass has a cooperative
-five-second wall-clock budget; it checks between work units and within
-long decoding loops, and reports `capped_time` on expiration. A blocking
-OS file operation cannot be interrupted by this deadline.
+five-second wall-clock scan budget; it checks between work units and within
+long decoding loops, and reports `capped_time` on expiration. Already collected
+evidence is grouped and formatted after the scan regardless of expiration.
+A blocking OS file operation cannot be interrupted by this deadline.
 
 After exit, the loader matches active Blueprint frames, typed local object
 references and clearly labelled invalid return-value locals against decoded
@@ -549,9 +550,9 @@ maps packages in the current merged PAK to their original effective mod when
 the fingerprint and source table validate. Generated, mixed and ambiguous
 packages do not get a single owner. Qualified export definitions and resolved
 imports for reported frame identities are grouped by evidence kind and source
-mod, in integration order, without a numerical mod score. Non-effective
-package contributors are annotated as such, not identified as the supplier
-of a particular symbol.
+mod, in integration order, without a numerical mod score. Only the actual header provider is credited with qualified resource-map
+evidence; sidecar providers and generated inputs are annotated separately
+as per-file provenance.
 Generated package evidence is listed separately. Mixed, generated and unknown
 packages retain per-file providers and non-discarded candidates. Source-index
 matches are suppressed only when the ledger explicitly records all known

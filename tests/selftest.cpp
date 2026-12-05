@@ -1090,6 +1090,9 @@ void TestPakCompatibility()
         "#0  /Game/Other/Unrelated.Unrelated_C:ConfigureCosmetics\n";
     const auto different = analyse("static-different.txt", differentReport.c_str());
     CHECK(has(different, "write_scan.related_writes     : 0"));
+    CHECK(has(different, "write_scan.verdict        : none_found_in_direct_assignments"));
+    CHECK(has(different, "by-ref struct/array operations"));
+    CHECK(has(different, "out-parameters, data assets and DataTable rows"));
     CHECK(!has(different, "static_write[1].property      : VanityIcon"));
     const std::string frameReport =
         "--- blueprint call stack (1 frame) ---\n"
@@ -1163,9 +1166,10 @@ void TestPakCompatibility()
             "#3  /Game/Data/BP_GameData.BP_GameData_C:GetVanityCategoryIcon\n";
         const auto owned = analyse("static-owned.txt", reportWithFrame.c_str());
         CHECK(has(owned, "analysis.ownership        : verified_current_installation"));
-        CHECK(has(owned, "static_mod_evidence.resolved_import.total : 2"));
+        CHECK(has(owned, "static_mod_evidence.resolved_import.total : 1"));
         CHECK(has(owned, "static_mod_evidence.resolved_import[1].mod : Winning mod (integration_order=0)"));
-        CHECK(has(owned, "static_mod_evidence.resolved_import[2].mod : Overwritten mod (integration_order=1)"));
+        CHECK(!has(owned, "static_mod_evidence.resolved_import[2].mod"));
+        CHECK(has(owned, "fsd/content/mod/bp_mixed; mixed_header_provider"));
         CHECK(!has(owned, "static_mod_rank"));
         // The second mod is overwritten for ordinary packages, but wins
         // the mixed sidecar and is a generated input elsewhere.
@@ -1184,6 +1188,52 @@ void TestPakCompatibility()
         CHECK(!has(owned, "frame_map[1].mod"));
         const auto ownedWarm = analyse("static-owned-warm.txt", reportWithFrame.c_str());
         CHECK(evidenceOnly(ownedWarm) == evidenceOnly(owned));
+
+        // Deterministically expire the scan after the first merged header
+        // (BP_Mixed). Collected evidence must still be grouped and printed.
+        {
+            analysis::ScanHooks hooks;
+            int checks = 0;
+            hooks.stopBeforeHeader = [&](const fs::path& path) {
+                return path == merged && ++checks == 2;
+            };
+            const auto timed = temp / "static-mid-timeout.txt";
+            { std::ofstream(timed) << reportWithFrame; }
+            CHECK(analysis::AppendTo(timed, exe, {}, true, std::chrono::seconds(5), &hooks));
+            std::ifstream in(timed);
+            const std::string result((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            CHECK(checks == 2);
+            CHECK(has(result, "analysis.coverage         : capped_time"));
+            CHECK(has(result, "static_mod_evidence.coverage : capped_time"));
+            CHECK(has(result, "analysis.deadline        : capped_time"));
+            CHECK(has(result, "write_scan.coverage       : capped_time"));
+            CHECK(has(result, "static_mod_evidence.resolved_import.total : 1"));
+            CHECK(has(result, "fsd/content/mod/bp_mixed; mixed_header_provider"));
+        }
+        // Alter the stamp at the archive commit boundary, not by racing a
+        // worker thread. Neither resource evidence nor frame mapping survives.
+        {
+            const auto originalStamp = fs::last_write_time(merged);
+            analysis::ScanHooks hooks;
+            hooks.beforeResourceVerify = [&](const fs::path& path) {
+                if (path == merged) fs::last_write_time(path, originalStamp + std::chrono::seconds(2));
+            };
+            const auto changed = temp / "static-changed-pak.txt";
+            { std::ofstream(changed) << reportWithFrame; }
+            CHECK(analysis::AppendTo(changed, exe, {}, true, std::chrono::seconds(5), &hooks));
+            fs::last_write_time(merged, originalStamp);
+            std::ifstream in(changed);
+            const std::string result((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            CHECK(has(result, "analysis.paks_changed_or_unverified : 1"));
+            CHECK(has(result, "analysis.headers_discarded : 4"));
+            CHECK(has(result, "analysis.headers_not_parsed : 4"));
+            CHECK(has(result, "static_mod_evidence.resolved_import.total : 0"));
+            CHECK(has(result, "write_scan.related_writes     : 0"));
+            CHECK(has(result, "frame_map.candidate_copies : 0"));
+            CHECK(has(result, "frame_map.paks_changed_or_unverified : 1"));
+            CHECK(has(result, "frame_map.paks_unreadable : 0"));
+            CHECK(has(result, "frame_map.discarded_copies : 1"));
+        }
 
         // Exceed the display limits for generated packages and assignments.
         // Every discovered group contributes to totals, not necessarily display.
@@ -1257,6 +1307,7 @@ void TestPakCompatibility()
         CHECK(has(starved, "write_scan.coverage       : capped\n"));
         CHECK(has(starved, "write_scan.packages_attempted : 512"));
         CHECK(has(starved, "frame_map.candidate_copies : 1"));
+        CHECK(has(starved, "frame_map.coverage        : inspected_mod_pak_copies"));
         CHECK(has(starved, "frame_map[1].function      : /Game/mod/zz_frame.BP_CustomCosmetics_C.ConfigureCosmetics"));
     }
     // Static analysis is opt-in. A zero budget is a deterministic deadline test.
