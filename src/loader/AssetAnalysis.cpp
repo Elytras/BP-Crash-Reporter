@@ -1035,10 +1035,11 @@ std::string AnalyzeStaticSymbols(const std::string& report, const fs::path& game
         if (hit.merged) {
             const auto possible = possibleSources.find(hit.package);
             if (possible != possibleSources.end()) {
-                out << prefix << "possible_source.total : " << possible->second.size() << "\n";
+                const auto label = prefix + (packageOwner(hit.package, true) ? "additional_source" : "possible_source");
+                out << label << ".total : " << possible->second.size() << "\n";
                 for (std::size_t i = 0; i < possible->second.size() && i < kMaxModsListed; ++i)
-                    out << prefix << "possible_source : " << possible->second[i] << "\n";
-                out << prefix << "possible_source.omitted : " << (possible->second.size() > kMaxModsListed ?
+                    out << label << " : " << possible->second[i] << "\n";
+                out << label << ".omitted : " << (possible->second.size() > kMaxModsListed ?
                     possible->second.size() - kMaxModsListed : 0) << "\n";
             }
         }
@@ -1211,10 +1212,11 @@ std::string AnalyzePaks(const std::string& report, const fs::path& gameExe, cons
             else FileProviderLines(out, prefix, *owner, ownership);
         }
         const auto names = ModsShipping(context, package, project, owner);
-        out << prefix << "possible_source.total : " << names.size() << "\n";
+        const auto label = prefix + (owner ? "additional_source" : "possible_source");
+        out << label << ".total : " << names.size() << "\n";
         for (std::size_t i = 0; i < names.size() && i < kMaxListed; ++i)
-            out << prefix << "possible_source[" << i + 1 << "] : " << names[i] << "\n";
-        out << prefix << "possible_source.omitted : " << (names.size() > kMaxListed ? names.size() - kMaxListed : 0) << "\n";
+            out << label << "[" << i + 1 << "] : " << names[i] << "\n";
+        out << label << ".omitted : " << (names.size() > kMaxListed ? names.size() - kMaxListed : 0) << "\n";
     };
 
     if (missingFunction) {

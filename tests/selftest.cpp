@@ -1044,6 +1044,37 @@ void TestPakCompatibility()
         CHECK(exact.kind == symbols::Kind::Import && exact.qualified);
         const auto unrelated = matched("/Game/Other/Unrelated.Unrelated_C");
         CHECK(unrelated.kind == symbols::Kind::NameMap && !unrelated.qualified);
+
+        // Two different qualified frame identities can share a short name.
+        // Preserve both, but do not promote an unrelated same-name resource.
+        auto duplicate = *tables;
+        duplicate.names.emplace_back("/Game/Other/BP_GameData");
+        auto root = duplicate.imports[0];
+        root.objectName = {static_cast<std::int32_t>(duplicate.names.size() - 1), 0};
+        auto owner = duplicate.imports[1]; owner.outer = -4;
+        auto function = duplicate.imports[2]; function.outer = -5;
+        duplicate.imports.push_back(root);
+        duplicate.imports.push_back(owner);
+        duplicate.imports.push_back(function);
+        const auto query = symbols::FromReport(
+            "--- blueprint call stack (2 frames) ---\n"
+            "#0 /Game/Data/BP_GameData.BP_GameData_C:GetVanityCategoryIcon\n"
+            "#1 /Game/Other/BP_GameData.BP_GameData_C:GetVanityCategoryIcon\n");
+        const auto matches = symbols::Matcher(query).MatchTables(duplicate, "/Game/Mod/BP_CustomCosmetics");
+        std::set<std::string> identities;
+        for (const auto& match : matches)
+            if (query[match.symbol].name == "GetVanityCategoryIcon" &&
+                match.qualified && match.kind == symbols::Kind::Import)
+                identities.insert(match.identity);
+        CHECK(identities.size() == 2);
+        CHECK(identities.contains("/Game/Data/BP_GameData.BP_GameData_C.GetVanityCategoryIcon"));
+        CHECK(identities.contains("/Game/Other/BP_GameData.BP_GameData_C.GetVanityCategoryIcon"));
+        const auto weak = symbols::FromReport(reportText);
+        const auto weakMatches = symbols::Matcher(weak).MatchTables(duplicate, "/Game/Mod/BP_CustomCosmetics");
+        CHECK(std::any_of(weakMatches.begin(), weakMatches.end(), [&](const auto& match) {
+            return weak[match.symbol].name == "GetVanityCategoryIcon" && !match.qualified &&
+                match.type == "ambiguous";
+        }));
     }
     const auto staticReport = analyse("static.txt", reportText.c_str());
     CHECK(has(staticReport, "--- static Blueprint symbol evidence"));
@@ -1111,9 +1142,9 @@ void TestPakCompatibility()
     wrong.replace(wrong.find("EX_LetObj"), 9, "EX_Jump");
     const auto rejectedMapping = analyse("static-wrong-opcode.txt", wrong.c_str());
     CHECK(has(rejectedMapping, "frame_map.candidate_copies : 0"));
-    // Real-shaped merged PAK and independent v1 provenance. Two identical
-    // packages from one mod must not double its per-symbol score. Generated,
-    // mixed and overwritten inputs must never become effective mod ranks.
+    // Real-shaped merged PAK and independent v1 provenance. Only the
+    // header provider receives qualified resource-map evidence, not the
+    // sidecar provider or a generated input.
     {
         std::string writeHeader, writePayload;
         {
@@ -1189,6 +1220,90 @@ void TestPakCompatibility()
         const auto ownedWarm = analyse("static-owned-warm.txt", reportWithFrame.c_str());
         CHECK(evidenceOnly(ownedWarm) == evidenceOnly(owned));
 
+        // Exercise the same ledger in the legacy Mintfixed and compatibility
+        // sections. A third, unrecorded source remains a possible source,
+        // but the two recorded providers must not be repeated in modLines.
+        manifest["source_mods"].push_back({{"integration_order", 2},
+            {"name", "Unrecorded source"}, {"provider", "file"},
+            {"modio_mod_id", nullptr}, {"modio_file_id", nullptr}});
+        { std::ofstream out(directory / "package_ownership.json"); out << manifest.dump(); }
+        json legacy = {{"schema_version", 2}, {"producer", "mintfixed"},
+            {"generated_unix_ms", 123}, {"captured_after_successful_install", true},
+            {"installed_pak", manifest["installed_pak"]}, {"installed_mods", json::array()}};
+        for (int i = 0; i < 3; ++i) {
+            json indexed = json::array({"FSD/Content/Mod/BP_Mixed.uasset"});
+            if (i == 1) indexed.push_back("FSD/Content/Mod/BP_Writes.uasset");
+            legacy["installed_mods"].push_back({
+                {"name", manifest["source_mods"][i]["name"]}, {"provider", "file"},
+                {"integration_order", i}, {"archive_type", "pak_or_unknown"},
+                {"archive", {{"path", shared::PathUtf8(temp / ("source" + std::to_string(i) + ".pak"))},
+                    {"exists", false}, {"byte_size", 0}, {"modified_unix_ms", nullptr}}},
+                {"archive_index", {{"status", "complete"}, {"paks", json::array({
+                    {{"member", nullptr}, {"complete", true}, {"packages", indexed}}
+                })}}}
+            });
+        }
+        const auto contextPath = directory / "crash_context.json";
+        { std::ofstream out(contextPath); out << legacy.dump(); }
+        const auto loaded = mintfixed::Load(exe);
+        CHECK(loaded.valid && mintfixed::LoadOwnership(exe, &loaded.context).valid);
+        const std::string native =
+            "time    : 2026-11-15 18:20:46\n"
+            "--- native context ---\n"
+            "module  : 0x00007FF700000000  size 0x10000\n"
+            "rip     : 0x00007FF700001000  (+0x1000)\n"
+            "bytes   : 41 75 CC 18 7D 13 48 6B C8 58 49 8B 40 10 48 8B\n";
+        {
+            std::ofstream log(exe.parent_path() / "bitfix.txt");
+            log << "2026-11-15 18:00:31.878541500 [INFO] <bitfix:24>:bitfix v0.1.0-7cd8ee9 loaded\n"
+                << "2026-11-15 18:00:31.901697300 [INFO] <bitfix:291>:calling patcher cap/1: on 7FF700001000\n"
+                << "2026-11-15 18:00:31.901714700 [INFO] <bitfix:142>:writing 75 to 7FF700001001\n"
+                << "2026-11-15 18:00:31.902662600 [INFO] <bitfix:80>:done executing\n";
+        }
+        const auto legacyReport = [&](const char* child) {
+            return native + "assert  : Could not find SuperStruct MissingParent_C to create " + child + "\n"
+                "--- blueprint call stack (2 frames) ---\n"
+                "#0 /Game/Mod/BP_Mixed.BP_CustomCosmetics_C:ConfigureCosmetics\n"
+                "#1 /Game/Mod/BP_Writes.BP_CustomCosmetics_C:ConfigureCosmetics\n";
+        };
+        const auto legacyMixed = analyse("legacy-mixed.txt", legacyReport("BP_Mixed_C").c_str());
+        CHECK(has(legacyMixed, "asset[1].ownership        : mixed"));
+        CHECK(has(legacyMixed, "asset[1].source_pak_hits  : 3"));
+        CHECK(has(legacyMixed, "asset[1].file[uasset].provider : mod Winning mod (integration_order=0)"));
+        CHECK(has(legacyMixed, "asset[1].file[uexp].provider : mod Overwritten mod (integration_order=1)"));
+        CHECK(has(legacyMixed, "asset[2].ownership        : generated"));
+        CHECK(has(legacyMixed, "asset[2].source_pak_hits  : 1"));
+        CHECK(has(legacyMixed, "asset[2].file[uasset].possible_source : Overwritten mod (integration_order=1; generated_input)"));
+        CHECK(has(legacyMixed, "child[1].ownership   : mixed"));
+        CHECK(has(legacyMixed, "child[1].file[uasset].provider : mod Winning mod (integration_order=0)"));
+        CHECK(has(legacyMixed, "child[1].file[uexp].provider : mod Overwritten mod (integration_order=1)"));
+        CHECK(has(legacyMixed, "child[1].additional_source.total : 1"));
+        CHECK(has(legacyMixed, "child[1].additional_source[1] : Unrecorded source (integration_order=2)"));
+        CHECK(!has(legacyMixed, "child[1].additional_source[2]"));
+        const auto legacyGenerated = analyse("legacy-generated.txt", legacyReport("BP_Writes_C").c_str());
+        CHECK(has(legacyGenerated, "child[1].ownership   : generated"));
+        CHECK(has(legacyGenerated, "child[1].file[uasset].provider : generated"));
+        CHECK(has(legacyGenerated, "child[1].file[uasset].possible_source : Overwritten mod (integration_order=1; generated_input)"));
+        CHECK(has(legacyGenerated, "child[1].additional_source.total : 0"));
+        const auto checkOrder = [&](const std::string& result, bool enabled) {
+            const auto mint = result.find("--- mintfixed mod attribution");
+            const auto compat = result.find("--- blueprint compatibility");
+            const auto bitfix = result.find("--- bitfix patches");
+            const auto stat = result.find("--- static Blueprint symbol evidence");
+            CHECK(mint != std::string::npos && mint < compat && compat < bitfix && bitfix != std::string::npos);
+            CHECK(enabled ? bitfix < stat && stat != std::string::npos : stat == std::string::npos);
+        };
+        checkOrder(legacyMixed, true);
+        const auto legacyOff = temp / "legacy-static-off.txt";
+        { std::ofstream(legacyOff) << legacyReport("BP_Mixed_C"); }
+        CHECK(triage::AppendTo(legacyOff, exe, {}));
+        {
+            std::ifstream in(legacyOff);
+            const std::string result((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            checkOrder(result, false);
+        }
+        fs::remove(exe.parent_path() / "bitfix.txt");
+
         // Deterministically expire the scan after the first merged header
         // (BP_Mixed). Collected evidence must still be grouped and printed.
         {
@@ -1209,14 +1324,23 @@ void TestPakCompatibility()
             CHECK(has(result, "write_scan.coverage       : capped_time"));
             CHECK(has(result, "static_mod_evidence.resolved_import.total : 1"));
             CHECK(has(result, "fsd/content/mod/bp_mixed; mixed_header_provider"));
+            CHECK(has(result, "possible_source.coverage : capped_time"));
+            const auto staticPart = evidenceOnly(result);
+            CHECK(has(staticPart, "additional_source.total : 1"));
+            CHECK(has(staticPart, "additional_source : Unrecorded source (integration_order=2)"));
         }
+        fs::remove(contextPath);
         // Alter the stamp at the archive commit boundary, not by racing a
         // worker thread. Neither resource evidence nor frame mapping survives.
         {
             const auto originalStamp = fs::last_write_time(merged);
             analysis::ScanHooks hooks;
             hooks.beforeResourceVerify = [&](const fs::path& path) {
-                if (path == merged) fs::last_write_time(path, originalStamp + std::chrono::seconds(2));
+                if (path == merged) {
+                    std::error_code ec;
+                    fs::last_write_time(path, originalStamp + std::chrono::seconds(2), ec);
+                    CHECK(!ec);
+                }
             };
             const auto changed = temp / "static-changed-pak.txt";
             { std::ofstream(changed) << reportWithFrame; }
