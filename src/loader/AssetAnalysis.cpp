@@ -541,6 +541,8 @@ std::string AnalyzeStaticSymbols(const std::string& report, const fs::path& game
         for (const auto& file : headers) {
             if (attempted >= kMaxPackages || bytes >= kMaxHeaderBytes) { capped = true; break; }
             ++attempted;
+            // A rejected or ambiguous index entry must never be revived by cache data.
+            if (reader.Files().at(file) < 0) continue;
             auto entry = archive.Find(file);
             std::vector<char> data;
             if (entry) {
