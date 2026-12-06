@@ -340,7 +340,8 @@ namespace bpc::triage
     /*
     Pick the report the crash belongs to among the ones `pid` wrote: bpcrash_<date>_<time>_<pid>_<seq>_t<tid>.txt.
     Load-time self-tests are skipped. Of the first-chance reports, the last one carrying a UE fatal message wins,
-    since the engine's own crash path can fault again after it; failing that, the last one.
+    since the engine's own crash path can fault again after it; failing that, the last one. A report that waited for
+    another thread's and was cut short ranks below the rest (see reports::Select).
     */
     fs::path AppendToReport(unsigned long pid, const fs::path& dir, const fs::path& gameExe,
                             const std::vector<fs::path>& extraPaks, bool staticAnalysis)

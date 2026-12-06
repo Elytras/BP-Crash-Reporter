@@ -503,7 +503,7 @@ cmake --build build --config Release --target selftest && build/Release/selftest
 ```
 
 `report_selection_test` checks which report a finished session is triaged from (pid, sequence,
-fatal first, session cutoff). The code is shared with `bpcrash-watch`, so it builds on both sides:
+fatal first, a cut-short waiter last, session cutoff). The code is shared with `bpcrash-watch`, so it builds on both sides:
 
 ```bash
 cmake --build build --config Release --target report_selection_test && build/Release/report_selection_test.exe

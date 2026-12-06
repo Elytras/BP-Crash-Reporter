@@ -97,8 +97,13 @@ namespace
         return true;
     }
 
+    /* The trailer marks a report the writer saw through to the end, a faulted pass included. One
+       without it was cut short by the process dying under it, which is what happens to a report
+       written after another thread's once that thread's crash path terminates the process.
+       reports::Select (src/loader/ReportSelection.h) matches this exact line. */
     void CloseReport()
     {
+        Add("=== end of report ===\n");
         Flush();
         if (g_file != INVALID_HANDLE_VALUE) { ::CloseHandle(g_file); g_file = INVALID_HANDLE_VALUE; }
     }
@@ -755,7 +760,7 @@ namespace
             __try { sym::ReleaseInjected(); }
             __except (EXCEPTION_EXECUTE_HANDLER) { }
         }
-        __except (EXCEPTION_EXECUTE_HANDLER) { }
+        __except (EXCEPTION_EXECUTE_HANDLER) { Add("<report writer faulted>\n"); }
         CloseReport();
     }
 
@@ -804,6 +809,9 @@ namespace
         }
         if (!waitedFor) dump::Breadcrumb(note);
 
+        /* reports::Select reads the "(written after thread" marker: a waiter's report is often cut
+           short by the first thread's crash path ending the process, and an unfinished one must
+           not outrank the finished report it waited behind. */
         char reason[128];
         if (waitedFor) ::sprintf_s(reason, "first-chance exception #%ld (written after thread %ld's report)", seq, waitedFor);
         else           ::sprintf_s(reason, "first-chance exception #%ld", seq);
