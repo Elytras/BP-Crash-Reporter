@@ -670,9 +670,28 @@ namespace
 
     // The handler.
 
+    /* The thread writing a report, or 0. It holds an owner rather than a flag because only that
+       thread faulting again is recursion; a fault on another thread waits its turn instead of
+       being dropped. The wait is bounded, since the owner may be stuck on a lock the waiting
+       thread holds (heap, loader, dbghelp). */
     volatile LONG g_inHandler = 0;
     volatile LONG g_seq = 0;        // every fatal-class exception seen, reported or skipped
     PVOID         g_veh = nullptr;
+    constexpr DWORD kGateWaitMs = 10000;
+
+    // Returns 0 once this thread holds the gate, else the thread holding it (this one on recursion).
+    LONG TakeGate(DWORD waitMs)
+    {
+        const LONG me = static_cast<LONG>(::GetCurrentThreadId());
+        const ULONGLONG deadline = ::GetTickCount64() + waitMs;
+        for (;;)
+        {
+            const LONG owner = ::InterlockedCompareExchange(&g_inHandler, me, 0);
+            if (owner == 0) return 0;
+            if (owner == me || ::GetTickCount64() >= deadline) return owner;
+            ::Sleep(5);
+        }
+    }
 
     bool IsFatal(DWORD code)
     {
@@ -764,16 +783,29 @@ namespace
                     er->ExceptionAddress, ::GetCurrentThreadId());
 
         // A fault raised by our own dumping must not recurse back into it.
-        if (::InterlockedCompareExchange(&g_inHandler, 1, 0) != 0)
+        const LONG me = static_cast<LONG>(::GetCurrentThreadId());
+        LONG owner = TakeGate(0);
+        const LONG waitedFor = (owner && owner != me) ? owner : 0;
+        if (waitedFor)
         {
-            ::strcat_s(note, "  -- SKIPPED (already inside the handler)");
+            // Breadcrumbed before the wait, so a process killed meanwhile still shows this fault.
+            char waiting[384];
+            ::sprintf_s(waiting, "%s  -- waiting for thread %ld's report", note, waitedFor);
+            dump::Breadcrumb(waiting);
+            owner = TakeGate(kGateWaitMs);
+        }
+        if (owner)
+        {
+            ::strcat_s(note, owner == me ? "  -- SKIPPED (already inside the handler)"
+                                         : "  -- SKIPPED (another thread's report did not finish in time)");
             dump::Breadcrumb(note);
             return EXCEPTION_CONTINUE_SEARCH;
         }
-        dump::Breadcrumb(note);
+        if (!waitedFor) dump::Breadcrumb(note);
 
-        char reason[64];
-        ::sprintf_s(reason, "first-chance exception #%ld", seq);
+        char reason[128];
+        if (waitedFor) ::sprintf_s(reason, "first-chance exception #%ld (written after thread %ld's report)", seq, waitedFor);
+        else           ::sprintf_s(reason, "first-chance exception #%ld", seq);
         WriteReport(reason, ep);
 
         ::InterlockedExchange(&g_inHandler, 0);
@@ -819,7 +851,7 @@ void bpc::dump::Arm()
 
 void bpc::dump::WriteNow(const char* reason)
 {
-    if (::InterlockedCompareExchange(&g_inHandler, 1, 0) != 0) return;
+    if (TakeGate(kGateWaitMs) != 0) return;
     WriteReport(reason, nullptr);
     ::InterlockedExchange(&g_inHandler, 0);
 }
