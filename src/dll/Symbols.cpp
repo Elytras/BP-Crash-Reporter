@@ -47,6 +47,7 @@ namespace
     */
     volatile LONG g_symOwner = 0;
     volatile LONG g_symStuck = 0;   // an owner already waited out once: not waited for again
+    volatile LONG g_symRefusals = 0;   // entries refused because another thread held dbghelp
 
     bool EnterSym()
     {
@@ -56,8 +57,14 @@ namespace
         {
             const LONG owner = ::InterlockedCompareExchange(&g_symOwner, me, 0);
             if (owner == 0) { g_symStuck = 0; return true; }
-            if (owner == me || owner == g_symStuck) return false;
-            if (::GetTickCount64() >= deadline) { g_symStuck = owner; return false; }
+            if (owner == me) return false;   // recursion, not contention
+            if (owner == g_symStuck) { ::InterlockedIncrement(&g_symRefusals); return false; }
+            if (::GetTickCount64() >= deadline)
+            {
+                g_symStuck = owner;
+                ::InterlockedIncrement(&g_symRefusals);
+                return false;
+            }
             ::Sleep(1);
         }
     }
@@ -313,6 +320,8 @@ bool bpc::sym::Init()
 bool bpc::sym::Ready() { return g_ready; }
 
 const char* bpc::sym::Status() { return g_status; }
+
+unsigned bpc::sym::Refusals() { return static_cast<unsigned>(g_symRefusals); }
 
 void bpc::sym::Refresh()
 {

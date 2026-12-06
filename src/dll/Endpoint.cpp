@@ -42,6 +42,14 @@ namespace
     constexpr unsigned kRejectAfter    = 240;     // ~60s at the caller's 250ms pacing
     constexpr int32_t  kHealthyObjects = 10000;   // a booted UE game is far past this
 
+    /* Attempts put off because dbghelp was busy with another thread's report. A turned-away name
+       lookup reads as "no symbol", and settling on that would install the byte decoder's answer
+       for the session even with a real PDB in the cache. So an attempt that was turned away is
+       retried rather than finished, up to a bound, past which the owner is taken to be stuck and
+       the attempt settles as it stands. */
+    unsigned           g_symBusyRetries = 0;
+    constexpr unsigned kSymBusyRetries = 120;     // 30s at the caller's quickest pacing
+
     void Say(const char* what, bool ok, const std::string& detail)
     {
         g_report += std::format("  [{}] {:<16} {}\n", ok ? '+' : '!', what, detail);
@@ -416,6 +424,7 @@ endpoint::Progress endpoint::TryInit()
 {
     if (g_ready) return Progress::Ready;
     struct PublishOnReturn { ~PublishOnReturn() { Publish(); } } publish;
+    const unsigned refusedBefore = sym::Refusals();
 
     /* Rebuilt every attempt, so the self-test in any report always describes the LATEST attempt
        rather than whatever the first one happened to see. */
@@ -476,6 +485,18 @@ endpoint::Progress endpoint::TryInit()
                 candidates ? std::format(" (first of {} direct calls in the forwarder)", candidates)
                            : std::string(" (by symbol name)"))
             : "not found; BP-to-BP frames will be missing from the stack");
+
+    /* A refusal counted while this attempt ran may be a crashing thread's rather than ours; then
+       the retry is merely redundant. Ours means a lookup by name, or a self-test note, was
+       skipped rather than missed. */
+    if (sym::Refusals() != refusedBefore && g_symBusyRetries < kSymBusyRetries)
+    {
+        ++g_symBusyRetries;
+        Say("symbols", false, std::format(
+            "dbghelp was busy with another thread's report; retrying so names are looked up (retry {} of {})",
+            g_symBusyRetries, kSymBusyRetries));
+        return Progress::NotYet;
+    }
 
     // ProcessInternal is the only hard requirement; it alone produces the Blueprint call stack.
     g_ready = true;
