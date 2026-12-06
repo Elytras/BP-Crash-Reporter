@@ -69,8 +69,9 @@ namespace bpc::endpoint
     bool            Ready();
     const Resolved& Get();
 
-    // Human-readable per-resolution outcome, one line each. Written into every dump header.
-    const std::string& Report();
+    /* Human-readable per-resolution outcome, one line each. Written into every dump header, from
+       any thread: it is the last finished attempt, in a static buffer the worker is not writing. */
+    const char* Report();
 
     // Object array access. This is the only place that knows the array's layout.
 

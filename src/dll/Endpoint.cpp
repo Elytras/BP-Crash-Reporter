@@ -1,6 +1,8 @@
 #include "Endpoint.h"
 
 #include <array>
+#include <atomic>
+#include <cstdio>
 #include <cstring>
 #include <format>
 
@@ -14,11 +16,24 @@ namespace plat = bpc::plat;
 namespace
 {
     endpoint::Resolved g_r;
-    /* Seeded, not empty: the pre-wait report in DllMain is written before the first TryInit,
+    std::string        g_report;   // the attempt being built; the worker's alone
+    bool               g_ready = false;
+
+    /* What Report() hands out. A crashing thread reads it at any moment while the worker rebuilds
+       g_report, so it never sees that string: each finished attempt is copied into whichever
+       buffer is not published, and only then published.
+       Seeded, not empty: the pre-wait report in DllMain is written before the first TryInit,
        and a bare "--- endpoint self-test ---" header with nothing under it reads as a bug in
        the report rather than as the honest "we have not looked yet" that it is. */
-    std::string        g_report = "  (not attempted yet -- still in startup)\n";
-    bool               g_ready = false;
+    char             g_published[2][4096] = { "  (not attempted yet -- still in startup)\n" };
+    std::atomic<int> g_shown{0};
+
+    void Publish()
+    {
+        const int next = 1 - g_shown.load();
+        std::snprintf(g_published[next], sizeof(g_published[next]), "%s", g_report.c_str());
+        g_shown.store(next);
+    }
 
     /* Consecutive attempts where the object array was healthy but ProcessInternal would not
        resolve. Only a sustained failure against a populated array is evidence of a broken scan
@@ -400,6 +415,7 @@ UObject* endpoint::ObjectByIndex(int32_t i)
 endpoint::Progress endpoint::TryInit()
 {
     if (g_ready) return Progress::Ready;
+    struct PublishOnReturn { ~PublishOnReturn() { Publish(); } } publish;
 
     /* Rebuilt every attempt, so the self-test in any report always describes the LATEST attempt
        rather than whatever the first one happened to see. */
@@ -468,4 +484,4 @@ endpoint::Progress endpoint::TryInit()
 
 bool                      endpoint::Ready() { return g_ready; }
 const endpoint::Resolved& endpoint::Get() { return g_r; }
-const std::string&        endpoint::Report() { return g_report; }
+const char*               endpoint::Report() { return g_published[g_shown.load()]; }

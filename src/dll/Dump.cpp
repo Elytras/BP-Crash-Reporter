@@ -49,7 +49,8 @@ namespace
         va_start(ap, fmt);
         const int n = ::vsnprintf(g_buf + g_len, kBufSize - g_len, fmt, ap);
         va_end(ap);
-        if (n > 0) g_len += static_cast<size_t>(n);
+        // n is the untruncated length; only what fit was written.
+        if (n > 0) g_len += (static_cast<size_t>(n) < kBufSize - g_len) ? static_cast<size_t>(n) : kBufSize - g_len - 1;
     }
 
     // Directory of this DLL, with a trailing backslash. Every artifact is written beside it.
@@ -92,7 +93,7 @@ namespace
             st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
         Add("version : %s\n\n", BPC_REPORTER_VERSION);
         Add("%s\n\n", sym::Status());
-        Add("--- endpoint self-test ---\n%s\n", endpoint::Report().c_str());
+        Add("--- endpoint self-test ---\n%s\n", endpoint::Report());
         return true;
     }
 
