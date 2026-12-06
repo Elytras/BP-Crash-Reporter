@@ -31,10 +31,51 @@ namespace
     PFN_SymFromName      p_SymFromName = nullptr;
     PFN_SymSrvIndexW     p_SymSrvGetFileIndexInfoW = nullptr;
 
-    bool g_ready = false;
+    // Set only once Init is done with dbghelp, so a crashing thread never meets a half-built session.
+    volatile bool g_ready = false;
     char g_status[1024] = "symbols: not initialised";
 
     HANDLE Self() { return ::GetCurrentProcess(); }
+
+    /*
+    dbghelp is single-threaded, and after Init two threads can be in it at once: the startup
+    worker (the endpoint's lookups) and a crashing thread (the report's symbol pass). Every call
+    after Init goes through this gate. It spins on the owner's thread id rather than locking: a
+    fault inside dbghelp re-enters on the owning thread, which must skip symbols rather than wait
+    on itself, and a report must not hang on a stuck owner. A caller that cannot get in falls back
+    to module+RVA. Every gated call is boxed, so a fault never leaves the gate held.
+    */
+    volatile LONG g_symOwner = 0;
+    volatile LONG g_symStuck = 0;   // an owner already waited out once: not waited for again
+    volatile LONG g_symRefusals = 0;   // entries refused because another thread held dbghelp
+
+    bool EnterSym()
+    {
+        const LONG me = static_cast<LONG>(::GetCurrentThreadId());
+        const ULONGLONG deadline = ::GetTickCount64() + 2000;
+        for (;;)
+        {
+            const LONG owner = ::InterlockedCompareExchange(&g_symOwner, me, 0);
+            if (owner == 0) { g_symStuck = 0; return true; }
+            if (owner == me) return false;   // recursion, not contention
+            if (owner == g_symStuck) { ::InterlockedIncrement(&g_symRefusals); return false; }
+            if (::GetTickCount64() >= deadline)
+            {
+                g_symStuck = owner;
+                ::InterlockedIncrement(&g_symRefusals);
+                return false;
+            }
+            ::Sleep(1);
+        }
+    }
+
+    void LeaveSym() { ::InterlockedExchange(&g_symOwner, 0); }
+
+    bool SymAt(const void* addr, DWORD64* disp, PSYMBOL_INFO si)
+    {
+        __try { return p_SymFromAddr(Self(), reinterpret_cast<DWORD64>(addr), disp, si) && si->Name[0]; }
+        __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+    }
 
     /* LOAD_ANYTHING is for a generated PDB beside an exe with no CodeView record, which dbghelp
        would otherwise reject. LoadMainModulePdb drops it again when the exe has one. */
@@ -172,6 +213,15 @@ namespace
         __try { return p_SymFromName(Self(), query, si) && si->Address; }
         __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
     }
+
+    void UnloadAllBut(DWORD64 keep)
+    {
+        bpc::sym::ForEachModule([](const char*, const void* base, size_t, void* ctx)
+        {
+            const auto b = reinterpret_cast<DWORD64>(base);
+            if (b != *static_cast<const DWORD64*>(ctx)) p_SymUnloadModule64(Self(), b);
+        }, &keep);
+    }
 }
 
 bool bpc::sym::Init()
@@ -242,8 +292,8 @@ bool bpc::sym::Init()
         ::sprintf_s(g_status, "symbols: SymInitialize failed (%lu) -- addresses stay numeric", ::GetLastError());
         return false;
     }
-    g_ready = true;
-    Refresh();   // register the modules loaded so far, locally, with no server behind it
+    // Not g_ready yet: until it is set, this thread is the only one allowed into dbghelp.
+    if (p_SymRefreshModuleList) p_SymRefreshModuleList(Self());   // the modules loaded so far, locally
 
     char why[MAX_PATH + 64]{};
     const wchar_t* pdb = LoadMainModulePdb(why, sizeof(why));
@@ -251,12 +301,19 @@ bool bpc::sym::Init()
     /* Force the game module's symbols resident now. With deferred loading the first lookup would
        happen inside the crash handler, parsing tens of MB through a heap that is a prime suspect
        at that moment. */
-    char probe[512];
-    Resolve(plat::ModuleBase() + 0x1000, probe, sizeof(probe));
+    {
+        alignas(8) uint8_t storage[sizeof(SYMBOL_INFO) + 1024]{};
+        auto* si = reinterpret_cast<PSYMBOL_INFO>(storage);
+        si->SizeOfStruct = sizeof(SYMBOL_INFO);
+        si->MaxNameLen = 1023;
+        DWORD64 disp = 0;
+        SymAt(plat::ModuleBase() + 0x1000, &disp, si);
+    }
 
     ::_snprintf_s(g_status, _TRUNCATE, "symbols: ready -- main module: %s%s%ls%s%s",
                 SymTypeName(reinterpret_cast<DWORD64>(plat::ModuleBase())),
                 pdb ? " (loaded by explicit path: " : "", pdb ? pdb : L"", pdb ? ")" : "", why);
+    g_ready = true;
     return true;
 }
 
@@ -264,9 +321,14 @@ bool bpc::sym::Ready() { return g_ready; }
 
 const char* bpc::sym::Status() { return g_status; }
 
+unsigned bpc::sym::Refusals() { return static_cast<unsigned>(g_symRefusals); }
+
 void bpc::sym::Refresh()
 {
-    if (g_ready && p_SymRefreshModuleList) p_SymRefreshModuleList(Self());
+    if (!g_ready || !p_SymRefreshModuleList || !EnterSym()) return;
+    __try { p_SymRefreshModuleList(Self()); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { }
+    LeaveSym();
 }
 
 bool bpc::sym::Resolve(const void* addr, char* out, size_t cap)
@@ -290,7 +352,7 @@ bool bpc::sym::Resolve(const void* addr, char* out, size_t cap)
 
     const auto rva = reinterpret_cast<uintptr_t>(addr) - reinterpret_cast<uintptr_t>(mod);
 
-    if (g_ready)
+    if (g_ready && EnterSym())
     {
         // SYMBOL_INFO is variable-length: the name lives past the struct.
         alignas(8) uint8_t storage[sizeof(SYMBOL_INFO) + 1024]{};
@@ -299,26 +361,24 @@ bool bpc::sym::Resolve(const void* addr, char* out, size_t cap)
         si->MaxNameLen = 1023;
 
         DWORD64 disp = 0;
-        __try
+        const bool hit = SymAt(addr, &disp, si);   // a fault falls through to module+RVA
+        LeaveSym();
+        if (hit)
         {
-            if (p_SymFromAddr(Self(), reinterpret_cast<DWORD64>(addr), &disp, si) && si->Name[0])
-            {
-                /* Sanity-check the displacement. These PDBs are generated and have gaps, so
-                   dbghelp attributes an address to whatever public symbol precedes it, and
-                   +0x1B13 into "CheatGodMode_Implementation" is a guess rather than a fact. Past
-                   a plausible function size we lead with module+RVA and demote the symbol to a
-                   hint, and drop it entirely if the displacement is nonsense. */
-                // Truncating formats: a long template name overflowing `out` would make sprintf_s
-                // call the CRT's invalid-parameter handler, which fastfails the whole process.
-                if (disp == 0)              ::_snprintf_s(out, cap, _TRUNCATE, "%s!%s", name, si->Name);
-                else if (disp <= 0x1000)    ::_snprintf_s(out, cap, _TRUNCATE, "%s!%s+0x%llX", name, si->Name, disp);
-                else if (disp <= 0x100000)  ::_snprintf_s(out, cap, _TRUNCATE, "%s+0x%zX  (nearest: %s+0x%llX)",
-                                                          name, rva, si->Name, disp);
-                else                        ::_snprintf_s(out, cap, _TRUNCATE, "%s+0x%zX", name, rva);
-                return true;
-            }
+            /* Sanity-check the displacement. These PDBs are generated and have gaps, so
+               dbghelp attributes an address to whatever public symbol precedes it, and
+               +0x1B13 into "CheatGodMode_Implementation" is a guess rather than a fact. Past
+               a plausible function size we lead with module+RVA and demote the symbol to a
+               hint, and drop it entirely if the displacement is nonsense. */
+            // Truncating formats: a long template name overflowing `out` would make sprintf_s
+            // call the CRT's invalid-parameter handler, which fastfails the whole process.
+            if (disp == 0)              ::_snprintf_s(out, cap, _TRUNCATE, "%s!%s", name, si->Name);
+            else if (disp <= 0x1000)    ::_snprintf_s(out, cap, _TRUNCATE, "%s!%s+0x%llX", name, si->Name, disp);
+            else if (disp <= 0x100000)  ::_snprintf_s(out, cap, _TRUNCATE, "%s+0x%zX  (nearest: %s+0x%llX)",
+                                                      name, rva, si->Name, disp);
+            else                        ::_snprintf_s(out, cap, _TRUNCATE, "%s+0x%zX", name, rva);
+            return true;
         }
-        __except (EXCEPTION_EXECUTE_HANDLER) { /* fall through to module+RVA */ }
     }
 
     ::_snprintf_s(out, cap, _TRUNCATE, "%s+0x%zX", name, rva);
@@ -327,13 +387,10 @@ bool bpc::sym::Resolve(const void* addr, char* out, size_t cap)
 
 void bpc::sym::ReleaseInjected()
 {
-    if (!g_ready || !p_SymUnloadModule64) return;
-    const auto keep = reinterpret_cast<DWORD64>(bpc::plat::ModuleBase());
-    ForEachModule([](const char*, const void* base, size_t, void* ctx)
-    {
-        const auto b = reinterpret_cast<DWORD64>(base);
-        if (b != *static_cast<const DWORD64*>(ctx)) p_SymUnloadModule64(Self(), b);
-    }, const_cast<DWORD64*>(&keep));
+    if (!g_ready || !p_SymUnloadModule64 || !EnterSym()) return;
+    __try { UnloadAllBut(reinterpret_cast<DWORD64>(bpc::plat::ModuleBase())); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { }
+    LeaveSym();
 }
 
 void bpc::sym::ForEachModule(void (*fn)(const char*, const void*, size_t, void*), void* ctx)
@@ -378,10 +435,14 @@ const void* bpc::sym::AddressOf(const char* symbol)
     */
     char qualified[512];
     ::sprintf_s(qualified, "%s!%s", MainModuleName(), symbol);
-    if (LookUp(qualified, si)) return reinterpret_cast<const void*>(si->Address);
-
-    si->SizeOfStruct = sizeof(SYMBOL_INFO);
-    si->MaxNameLen = 1023;
-    if (LookUp(symbol, si)) return reinterpret_cast<const void*>(si->Address);
-    return nullptr;
+    if (!EnterSym()) return nullptr;
+    bool found = LookUp(qualified, si);
+    if (!found)
+    {
+        si->SizeOfStruct = sizeof(SYMBOL_INFO);
+        si->MaxNameLen = 1023;
+        found = LookUp(symbol, si);
+    }
+    LeaveSym();
+    return found ? reinterpret_cast<const void*>(si->Address) : nullptr;
 }

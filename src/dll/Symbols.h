@@ -49,6 +49,15 @@ namespace bpc::sym
     */
     const void* AddressOf(const char* symbol);
 
+    /*
+    How many times a caller was turned away from dbghelp because another thread held it (a report
+    being written, or the startup worker). A turned-away Resolve or AddressOf answers as if the
+    symbol were absent, so a caller for whom "busy" and "not found" differ compares this before and
+    after: a change means the answer may only have been "not now". Recursion on the owning thread
+    is not counted.
+    */
+    unsigned Refusals();
+
     // Pick up modules injected after Init. Cheap enough to call once per crash.
     void Refresh();
 

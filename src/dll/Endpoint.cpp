@@ -1,6 +1,8 @@
 #include "Endpoint.h"
 
 #include <array>
+#include <atomic>
+#include <cstdio>
 #include <cstring>
 #include <format>
 
@@ -14,11 +16,24 @@ namespace plat = bpc::plat;
 namespace
 {
     endpoint::Resolved g_r;
-    /* Seeded, not empty: the pre-wait report in DllMain is written before the first TryInit,
+    std::string        g_report;   // the attempt being built; the worker's alone
+    bool               g_ready = false;
+
+    /* What Report() hands out. A crashing thread reads it at any moment while the worker rebuilds
+       g_report, so it never sees that string: each finished attempt is copied into whichever
+       buffer is not published, and only then published.
+       Seeded, not empty: the pre-wait report in DllMain is written before the first TryInit,
        and a bare "--- endpoint self-test ---" header with nothing under it reads as a bug in
        the report rather than as the honest "we have not looked yet" that it is. */
-    std::string        g_report = "  (not attempted yet -- still in startup)\n";
-    bool               g_ready = false;
+    char             g_published[2][4096] = { "  (not attempted yet -- still in startup)\n" };
+    std::atomic<int> g_shown{0};
+
+    void Publish()
+    {
+        const int next = 1 - g_shown.load();
+        std::snprintf(g_published[next], sizeof(g_published[next]), "%s", g_report.c_str());
+        g_shown.store(next);
+    }
 
     /* Consecutive attempts where the object array was healthy but ProcessInternal would not
        resolve. Only a sustained failure against a populated array is evidence of a broken scan
@@ -26,6 +41,14 @@ namespace
     unsigned           g_piFailures = 0;
     constexpr unsigned kRejectAfter    = 240;     // ~60s at the caller's 250ms pacing
     constexpr int32_t  kHealthyObjects = 10000;   // a booted UE game is far past this
+
+    /* Attempts put off because dbghelp was busy with another thread's report. A turned-away name
+       lookup reads as "no symbol", and settling on that would install the byte decoder's answer
+       for the session even with a real PDB in the cache. So an attempt that was turned away is
+       retried rather than finished, up to a bound, past which the owner is taken to be stuck and
+       the attempt settles as it stands. */
+    unsigned           g_symBusyRetries = 0;
+    constexpr unsigned kSymBusyRetries = 120;     // 30s at the caller's quickest pacing
 
     void Say(const char* what, bool ok, const std::string& detail)
     {
@@ -400,6 +423,8 @@ UObject* endpoint::ObjectByIndex(int32_t i)
 endpoint::Progress endpoint::TryInit()
 {
     if (g_ready) return Progress::Ready;
+    struct PublishOnReturn { ~PublishOnReturn() { Publish(); } } publish;
+    const unsigned refusedBefore = sym::Refusals();
 
     /* Rebuilt every attempt, so the self-test in any report always describes the LATEST attempt
        rather than whatever the first one happened to see. */
@@ -461,6 +486,18 @@ endpoint::Progress endpoint::TryInit()
                            : std::string(" (by symbol name)"))
             : "not found; BP-to-BP frames will be missing from the stack");
 
+    /* A refusal counted while this attempt ran may be a crashing thread's rather than ours; then
+       the retry is merely redundant. Ours means a lookup by name, or a self-test note, was
+       skipped rather than missed. */
+    if (sym::Refusals() != refusedBefore && g_symBusyRetries < kSymBusyRetries)
+    {
+        ++g_symBusyRetries;
+        Say("symbols", false, std::format(
+            "dbghelp was busy with another thread's report; retrying so names are looked up (retry {} of {})",
+            g_symBusyRetries, kSymBusyRetries));
+        return Progress::NotYet;
+    }
+
     // ProcessInternal is the only hard requirement; it alone produces the Blueprint call stack.
     g_ready = true;
     return Progress::Ready;
@@ -468,4 +505,4 @@ endpoint::Progress endpoint::TryInit()
 
 bool                      endpoint::Ready() { return g_ready; }
 const endpoint::Resolved& endpoint::Get() { return g_r; }
-const std::string&        endpoint::Report() { return g_report; }
+const char*               endpoint::Report() { return g_published[g_shown.load()]; }
