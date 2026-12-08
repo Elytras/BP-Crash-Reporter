@@ -35,6 +35,11 @@ jobs:
           cmake --build build-linux
       - name: Build bpcrash-watch
         run: g++ -O2 -std=c++20 -o bpcrash-watch linux/bpcrash-watch.cpp
+      - name: Upload the watcher build
+        uses: actions/upload-artifact@v4
+        with:
+          name: bpcrash-watch
+          path: bpcrash-watch
       - name: Native tests
         run: |
           g++ -O2 -std=c++20 -o report_selection_test tests/report_selection.cpp && ./report_selection_test
