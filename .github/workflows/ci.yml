@@ -34,7 +34,8 @@ jobs:
           cmake -B build-linux -G Ninja -DCMAKE_TOOLCHAIN_FILE=cmake/linux-mingw-clang.toolchain.cmake
           cmake --build build-linux
       - name: Build bpcrash-watch
-        run: g++ -O2 -std=c++20 -o bpcrash-watch linux/bpcrash-watch.cpp
+        # Static like the released binaries: no libstdc++ version dependency on the target machine.
+        run: g++ -static -O2 -std=c++20 -o bpcrash-watch linux/bpcrash-watch.cpp
       - name: Upload the watcher build
         uses: actions/upload-artifact@v4
         with:
