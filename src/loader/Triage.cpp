@@ -242,8 +242,12 @@ namespace bpc::triage
         if (!Matches(d, super, created))
             return done(("the log's last dependency dump is not for " + created + " / " + super + ", so it is context only").c_str());
 
+        // An unrecognized linker path may be an arbitrary host filename, not a package.
+        if (!StartsWith(linkedPackage, "/Game/"))
+            return done("the linker did not resolve to a game package");
+
         // The packages to look for, child first.
-        std::vector<std::string> packages{ PackageOf(d.linker, project) };
+        std::vector<std::string> packages{ linkedPackage };
         for (const auto& m : d.missing)
             if (std::find(packages.begin(), packages.end(), PackageOf(m, project)) == packages.end())
                 packages.push_back(PackageOf(m, project));
@@ -251,6 +255,7 @@ namespace bpc::triage
         std::map<std::string, std::string> want;   // lowercased pak path -> package
         for (const auto& pkg : packages)
         {
+            if (!StartsWith(pkg, "/Game/")) continue;
             const std::string rel = Lower(project + "/Content/" + pkg.substr(6));
             want[rel + ".uasset"] = want[rel + ".umap"] = pkg;
         }
@@ -281,9 +286,14 @@ namespace bpc::triage
 
         out += "paks    : (searched " + reportPaths(projectDir / "Content" / "Paks") + ", " + reportPaths(projectDir / "Mods")
              + (extraPaks.empty() ? "" : " and the cfg's `paks`") + ")\n";
+        const auto displayPackage = [&](const std::string& pkg) {
+            if (StartsWith(pkg, "/Game/") || StartsWith(pkg, "/Engine/") ||
+                StartsWith(pkg, "/Script/") || pkg == "?") return pkg;
+            return reportPaths.Text(pkg);
+        };
         for (const auto& pkg : packages)
         {
-            out += "  " + pkg + "\n";
+            out += "  " + displayPackage(pkg) + "\n";
             if (found[pkg].empty()) out += "      (in no pak found here)\n";
             for (const auto& pak : found[pkg]) out += "      " + reportPaths.Text(pak) + "\n";
         }
@@ -303,7 +313,7 @@ namespace bpc::triage
 
         out += std::string(function ? ", which the parent class as loaded does not have"
                                     : ", which was not created (its package failed to load, or no longer holds it)")
-             + ".\n          Parent package: " + parent
+             + ".\n          Parent package: " + displayPackage(parent)
              + ". The two usually come from different builds: a Blueprint cooked against another version of its\n"
                "          parent, or a pak that replaced the parent. Update or remove the mod that ships the first package,\n"
                "          or the one that replaced the second (the paks above).\n\n";
