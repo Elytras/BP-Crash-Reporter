@@ -178,8 +178,11 @@ The actual filesystem paths used for opening files and resolving symbols are
 unchanged.
 
 Free-form text uses conservative recognition of Windows drive/UNC paths, file
-URLs and common POSIX roots; an unquoted path may cause the rest of that line
-to be omitted. This is path redaction, not a guarantee of anonymity: arbitrary
+URLs, root-relative Windows paths, drive-relative paths with directory
+separators, common home-directory shorthands and POSIX roots; an unquoted
+path may cause the rest of that line to be omitted. Filesystem errors omit
+the exception's embedded paths, and JSON errors omit potentially sensitive
+input excerpts. This is path redaction, not a guarantee of anonymity: arbitrary
 relative paths, unusual POSIX roots, mod names, Blueprint strings, module names
 and other values can still contain personal information. Review reports before
 sharing. Previously generated files are not retroactively modified.

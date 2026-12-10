@@ -129,6 +129,7 @@ std::map<std::string, Candidate> FindCandidates(const std::string& report, const
 }
 
 std::string SafeText(std::string value, std::size_t limit = 256) {
+    value = shared::RedactReportText(std::move(value));
     if (value.size() > limit) value.resize(limit);
     for (char& c : value) if (static_cast<unsigned char>(c) < 32 || c == 127) c = ' ';
     return value;
@@ -1397,7 +1398,7 @@ bool AppendTo(const fs::path& report, const fs::path& gameExe,
             }
             catch (const std::exception& e) {
                 sections += "\n--- mintfixed mod attribution (bpcrash.exe) ---\nstatus       : analysis_failed\nerror.message: ";
-                sections += SafeText(e.what());
+                sections += SafeText(shared::ReportError(e));
                 sections += "\n";
             }
         }
@@ -1426,7 +1427,7 @@ bool AppendTo(const fs::path& report, const fs::path& gameExe,
             sections += AnalyzeStaticSymbols(body, gameExe, extraPaks, ownership, context, staticBudget, hooks);
         } catch (const std::exception& e) {
             sections += "\n" + std::string(kSymbolsMarker) + "\nstatus : analysis_failed\nerror : " +
-                        SafeText(e.what()) + "\n";
+                        SafeText(shared::ReportError(e)) + "\n";
         }
     }
     return append(sections) && bitfixOk && (appended || !sections.empty());

@@ -21,18 +21,29 @@ inline bool Starts(std::string_view text, std::size_t at, std::string_view prefi
 inline bool Boundary(char c) noexcept {
     return c == ' ' || c == '\t' || c == '\r' || c == '\n' ||
            c == '"' || c == '\'' || c == '(' || c == '[' || c == '=' ||
-           c == ':' || c == '<' || c == ',' || c == ';';
+           c == ':' || c == '<' || c == '>' || c == ',' || c == ';' ||
+           c == '{' || c == '}' || c == '|' || c == ']';
 }
 inline bool PathStart(std::string_view text, std::size_t i) noexcept {
     if (i >= text.size() || (i && !Boundary(text[i - 1]))) return false;
     const auto left = text.size() - i;
     if (left >= 3 && Alpha(text[i]) && text[i + 1] == ':' && Separator(text[i + 2]))
         return true;
-    if (left >= 2 && text[i] == '\\' && text[i + 1] == '\\') return true;
+    // Root-relative Windows paths, including UNC and extended device paths.
+    if (text[i] == '\\' && left >= 2 && !Boundary(text[i + 1])) return true;
+    // Drive-relative Windows paths with an explicit directory separator.
+    if (left >= 3 && Alpha(text[i]) && text[i + 1] == ':') {
+        for (auto j = i + 2; j < text.size() && !Boundary(text[j]); ++j)
+            if (Separator(text[j])) return true;
+    }
     if (left >= 2 && text[i] == '/' && text[i + 1] == '/' &&
         (!i || text[i - 1] != ':')) return true;
     if (Starts(text, i, "file://")) return true;
-    if (Starts(text, i, "..\\") || Starts(text, i, ".\\")) return true;
+    if (Starts(text, i, "..\\") || Starts(text, i, ".\\") ||
+        Starts(text, i, "~\\") || Starts(text, i, "~/") ||
+        Starts(text, i, "%userprofile%\\") || Starts(text, i, "%userprofile%/") ||
+        Starts(text, i, "%appdata%\\") || Starts(text, i, "%localappdata%\\") ||
+        Starts(text, i, "$home/") || Starts(text, i, "${home}/")) return true;
     // Do not mistake Unreal virtual package roots (/Game, /Engine, /Script,
     // arbitrary plugin mounts) or web URLs for Unix filesystem paths.
     constexpr std::string_view roots[] = {
@@ -56,15 +67,16 @@ inline std::size_t RedactInPlace(char* data, std::size_t size) noexcept {
         // number and fatal message intact for compatibility/load triage.
         if (Starts(text, read, "[file:")) {
             for (std::size_t n = 0; n < 6; ++n) data[write++] = data[read++];
+            // Unknown is an engine sentinel, including when there is no Line field.
+            if (Starts(text, read, "unknown]")) {
+                for (std::size_t n = 0; n < 8; ++n) data[write++] = data[read++];
+                continue;
+            }
             const auto begin = read;
             const auto end = LineEnd(text, read);
             while (read < end && !Starts(text, read, "] [line:") &&
                    !Starts(text, read, "][line:")) ++read;
-            if (read - begin == 7 && Starts(text, begin, "unknown")) {
-                for (auto at = begin; at < read; ++at) data[write++] = data[at];
-            } else {
-                for (std::size_t n = 0; n < 3 && n < read - begin; ++n) data[write++] = '*';
-            }
+            for (std::size_t n = 0; n < 3 && n < read - begin; ++n) data[write++] = '*';
             continue;
         }
         if (!PathStart(text, read)) {
@@ -77,7 +89,7 @@ inline std::size_t RedactInPlace(char* data, std::size_t size) noexcept {
         // without such a boundary, fail closed for the rest of the line.
         const bool quotedWindows = read && text[read - 1] == '"' &&
             ((size - read >= 3 && Alpha(text[read]) && text[read + 1] == ':') ||
-             (size - read >= 2 && text[read] == '\\' && text[read + 1] == '\\'));
+             text[read] == '\\');
         while (read < end && !(quotedWindows && text[read] == '"')) ++read;
         for (std::size_t n = 0; n < 3 && n < read - begin; ++n) data[write++] = '*';
     }

@@ -275,7 +275,10 @@ LoadedContext Load(const fs::path& gameExe) {
             return result;
         }
         result.valid = true;
-    } catch (const std::exception& e) { result.error = e.what(); }
+    } catch (const Json::exception& e) {
+        // JSON errors can quote arbitrary manifest input, including private paths.
+        result.error = "invalid manifest JSON (error " + std::to_string(e.id) + ")";
+    } catch (const std::exception& e) { result.error = shared::ReportError(e); }
     return result;
 }
 
@@ -454,8 +457,12 @@ LoadedOwnership LoadOwnership(const fs::path& gameExe, const Context* context) {
                 throw std::runtime_error("duplicate ownership package");
         }
         result.valid = true;
+    } catch (const Json::exception& e) {
+        result.error = "invalid ownership JSON (error " + std::to_string(e.id) + ")";
+        result.sourceMods.clear();
+        result.packages.clear();
     } catch (const std::exception& e) {
-        result.error = e.what();
+        result.error = shared::ReportError(e);
         result.sourceMods.clear();
         result.packages.clear();
     }

@@ -51,8 +51,15 @@ namespace
         va_start(ap, fmt);
         const int n = ::vsnprintf(g_buf + g_len, kBufSize - g_len, fmt, ap);
         va_end(ap);
-        // n is the untruncated length; only what fit was written.
-        if (n > 0) g_len += (static_cast<size_t>(n) < kBufSize - g_len) ? static_cast<size_t>(n) : kBufSize - g_len - 1;
+        // A truncated formatted value may contain only an unrecognizable prefix
+        // of a sensitive path. Never write the truncated value.
+        if (n < 0 || static_cast<size_t>(n) >= kBufSize - g_len) {
+            constexpr char omitted[] = "<diagnostic text omitted: formatting failed or truncated>\n";
+            ::memcpy(g_buf + g_len, omitted, sizeof(omitted) - 1);
+            g_len += sizeof(omitted) - 1;
+        } else {
+            g_len += static_cast<size_t>(n);
+        }
     }
 
     // Directory of this DLL, with a trailing backslash. Every artifact is written beside it.
@@ -840,7 +847,10 @@ void bpc::dump::Breadcrumb(const char* phase)
     SYSTEMTIME st{};
     ::GetLocalTime(&st);
     char line[512];
-    const int n = ::sprintf_s(line, "%02d:%02d:%02d  %s\r\n", st.wHour, st.wMinute, st.wSecond, phase);
+    int n = ::snprintf(line, sizeof(line), "%02d:%02d:%02d  %s\r\n", st.wHour, st.wMinute, st.wSecond, phase);
+    if (n < 0 || static_cast<std::size_t>(n) >= sizeof(line))
+        n = ::snprintf(line, sizeof(line), "%02d:%02d:%02d  <status text omitted: truncated>\r\n",
+                       st.wHour, st.wMinute, st.wSecond);
 
     DWORD wrote = 0;
     ::SetFilePointer(h, 0, nullptr, FILE_END);

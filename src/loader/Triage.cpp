@@ -127,11 +127,24 @@ namespace bpc::triage
     std::string PackageOf(std::string_view path, std::string_view project)
     {
         if (StartsWith(path, "/Game/")) return std::string(path.substr(0, path.find_first_of(".:")));
+        // Accept Windows separators too, and require a complete project
+        // directory component rather than a substring of a private path.
+        std::string normalized(path);
+        std::replace(normalized.begin(), normalized.end(), '\\', '/');
         const std::string content = std::string(project) + "/Content/";
-        const auto at = path.find(content);
-        if (at == std::string_view::npos) return std::string(path);
-        auto rest = path.substr(at + content.size());
-        return "/Game/" + std::string(rest.substr(0, rest.rfind('.')));
+        const auto at = normalized.rfind(content);
+        if (at == std::string::npos || (at && normalized[at - 1] != '/'))
+            return std::string(path);
+        const std::string_view rest(normalized.data() + at + content.size(),
+                                    normalized.size() - at - content.size());
+        const auto dot = rest.rfind('.');
+        if (dot == std::string_view::npos || rest.substr(0, dot).empty() ||
+            rest.find("..") != std::string_view::npos ||
+            rest.find_first_of("\\:\r\n\t") != std::string_view::npos ||
+            rest.substr(0, dot).find('.') != std::string_view::npos ||
+            !(rest.ends_with(".uasset") || rest.ends_with(".umap") || rest.ends_with(".uexp")))
+            return std::string(path);
+        return "/Game/" + std::string(rest.substr(0, dot));
     }
 
     /*
@@ -234,11 +247,16 @@ namespace bpc::triage
         if (!LastDump(lines, d)) return done(("the log has no ****DumpDependencies block: " + reportPaths(log)).c_str());
         out += "log     : " + reportPaths(log) + "  (last dependency dump at line " + std::to_string(d.line + 1) + ", "
              + std::to_string(d.after) + " line(s) before the end)\n";
-        out += "creating: " + d.exportPath + "\n";
+        const auto displayObject = [&](const std::string& object) {
+            if (StartsWith(object, "/Game/") || StartsWith(object, "/Engine/") ||
+                StartsWith(object, "/Script/")) return object;
+            return reportPaths.Text(object);
+        };
+        out += "creating: " + displayObject(d.exportPath) + "\n";
         // Preserve the virtual package identity, not an absolute linker filename.
         const auto linkedPackage = PackageOf(d.linker, project);
         out += "in file : " + (StartsWith(linkedPackage, "/Game/") ? linkedPackage : reportPaths.Text(d.linker)) + "\n";
-        for (const auto& m : d.missing) out += "missing : " + m + "\n";
+        for (const auto& m : d.missing) out += "missing : " + displayObject(m) + "\n";
         if (!Matches(d, super, created))
             return done(("the log's last dependency dump is not for " + created + " / " + super + ", so it is context only").c_str());
 
@@ -340,7 +358,7 @@ namespace bpc::triage
             // Nothing up to wmain catches, and a throw here would end the watch loop.
             std::string text;
             try { text = Run(message, gameExe, extraPaks); }
-            catch (const std::exception& e) { text = std::string(kLoadMarker) + "\nno verdict: triage failed: " + e.what() + "\n\n"; }
+            catch (const std::exception& e) { text = std::string(kLoadMarker) + "\nno verdict: triage failed: " + shared::ReportError(e) + "\n\n"; }
             out << shared::RedactReportText(std::move(text));
             out.flush();
             if (!out) return false;

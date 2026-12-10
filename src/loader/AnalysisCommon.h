@@ -3,14 +3,16 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdint>
+#include <exception>
 #include <filesystem>
 #include <fstream>
-#include <map>
 #include <initializer_list>
-#include "../ReportPrivacy.h"
+#include <map>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
+#include "../ReportPrivacy.h"
 
 namespace bpc::shared {
 namespace fs = std::filesystem;
@@ -26,6 +28,14 @@ inline std::string PathUtf8(const fs::path& path) {
 inline std::string RedactReportText(std::string text) {
     text.resize(privacy::RedactInPlace(text.data(), text.size()));
     return text;
+}
+
+// Filesystem exceptions can contain paths even when they are relative or
+// do not match a recognizable path syntax. Only publish the error code message.
+inline std::string ReportError(const std::exception& error) {
+    if (const auto* fsError = dynamic_cast<const fs::filesystem_error*>(&error))
+        return "filesystem error: " + fsError->code().message();
+    return RedactReportText(error.what());
 }
 
 // Never serialize a caller-controlled filesystem path (including its basename).

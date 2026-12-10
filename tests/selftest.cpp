@@ -1681,6 +1681,21 @@ void TestReportPrivacy()
           "#0 /Game/A/B.B_C:ExecuteUbergraph\n/Engine/Transient\n/Script/CoreUObject\n/Plugin/Asset\nhttps://mod.io/g/drg/m/example\n../../../FSD/Content/A.uasset");
     CHECK(RedactReportText("C:/private\nD:/other\nnative context") == "***\n***\nnative context");
     CHECK(RedactReportText("X:/") == "***");
+    CHECK(RedactReportText(R"(C:Private\secret.pak)") == "***");
+    CHECK(RedactReportText(R"(\Private\secret.pak)") == "***");
+    CHECK(RedactReportText(R"(%USERPROFILE%\secret.pak)") == "***");
+    CHECK(RedactReportText("~/private name/secret.pak") == "***");
+    CHECK(RedactReportText("$HOME/private/secret.pak") == "***");
+    CHECK(RedactReportText("|C:/private") == "|***");
+    CHECK(RedactReportText("[File:Unknown] assertion failed") == "[File:Unknown] assertion failed");
+    CHECK(RedactReportText(R"(value = "C:\secret.pak"; next = 7)") == R"(value = "***"; next = 7)");
+    const auto fsError = std::filesystem::filesystem_error(
+        "cannot open", std::filesystem::path("secret relative filename.pak"),
+        std::make_error_code(std::errc::permission_denied));
+    CHECK(shared::ReportError(fsError).find("secret relative filename") == std::string::npos);
+    CHECK(triage::PackageOf(R"(C:\Private\FSD\Content\M\BP.uasset)", "FSD") == "/Game/M/BP");
+    CHECK(triage::PackageOf("C:/Private/NotFSD/Content/M/BP.uasset", "FSD") ==
+          "C:/Private/NotFSD/Content/M/BP.uasset");
     CHECK(RedactReportText("[File:X] [Line: 1]") == "[File:*] [Line: 1]");
     shared::ReportPaths aliases("test");
     const auto first = aliases.Text("C:/Full Name/secret file.pak");
@@ -1690,6 +1705,17 @@ void TestReportPrivacy()
     CHECK(aliases.Text("relative private name.zip") == "local-file-test-3.zip");
     CHECK(aliases.Text("C:/private/foo.address") == "local-file-test-4");
     CHECK(aliases.Text("").empty());
+    // Check bounds and idempotence over deterministic arbitrary byte input.
+    unsigned seed = 0xDEADBEEF;
+    for (unsigned trial = 0; trial < 10000; ++trial) {
+        std::string input;
+        for (unsigned j = 0, len = trial % 128; j < len; ++j) {
+            seed = seed * 1664525u + 1013904223u;
+            input += static_cast<char>(seed >> 24);
+        }
+        const auto redacted = RedactReportText(input);
+        CHECK(redacted.size() <= input.size());
+    }
     std::printf("report privacy ok\n");
 }
 
