@@ -1,4 +1,5 @@
 #include "Dump.h"
+#include "../ReportPrivacy.h"
 
 #include <cstdarg>
 #include <cstdio>
@@ -35,8 +36,9 @@ namespace
     {
         if (g_file != INVALID_HANDLE_VALUE && g_len)
         {
+            const auto safeLen = privacy::RedactInPlace(g_buf, g_len);
             DWORD wrote = 0;
-            ::WriteFile(g_file, g_buf, static_cast<DWORD>(g_len), &wrote, nullptr);
+            ::WriteFile(g_file, g_buf, static_cast<DWORD>(safeLen), &wrote, nullptr);
             ::FlushFileBuffers(g_file);
         }
         g_len = 0;
@@ -842,7 +844,10 @@ void bpc::dump::Breadcrumb(const char* phase)
 
     DWORD wrote = 0;
     ::SetFilePointer(h, 0, nullptr, FILE_END);
-    ::WriteFile(h, line, static_cast<DWORD>(n), &wrote, nullptr);
+    if (n > 0) {
+        const auto safeLen = privacy::RedactInPlace(line, static_cast<std::size_t>(n));
+        ::WriteFile(h, line, static_cast<DWORD>(safeLen), &wrote, nullptr);
+    }
     ::FlushFileBuffers(h);
     ::CloseHandle(h);
 }

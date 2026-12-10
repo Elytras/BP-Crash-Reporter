@@ -166,6 +166,24 @@ self-test for each of the five resolutions, so you can see what the tool found. 
   [+] ProcessLocal     +0x1A4F0C0
 ```
 
+### Local path privacy
+
+Crash reports and status files redact recognized local filesystem paths before
+writing them. Post-exit analysis additionally replaces explicit filesystem
+locations (including PAK and ZIP filenames) with aliases such as
+`local-file-compat-1.pak`. Aliases distinguish files within each diagnostic
+section; they are not stable identifiers across reports. Unreal package paths,
+mod names, ZIP member names, line numbers and diagnostic verdicts remain available.
+The actual filesystem paths used for opening files and resolving symbols are
+unchanged.
+
+Free-form text uses conservative recognition of Windows drive/UNC paths, file
+URLs and common POSIX roots; an unquoted path may cause the rest of that line
+to be omitted. This is path redaction, not a guarantee of anonymity: arbitrary
+relative paths, unusual POSIX roots, mod names, Blueprint strings, module names
+and other values can still contain personal information. Review reports before
+sharing. Previously generated files are not retroactively modified.
+
 ## Pointing it at another game
 
 Change the one line in `bpcrash.cfg`.

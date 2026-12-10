@@ -213,6 +213,7 @@ namespace bpc::triage
 
     std::string Run(const std::string& assertMessage, const fs::path& gameExe, const std::vector<fs::path>& extraPaks)
     {
+        shared::ReportPaths reportPaths("load");
         std::string out = "--- load triage (written by bpcrash.exe after the game exited) ---\n";
         const auto done = [&](const char* why) { return out + "no verdict: " + why + "\n\n"; };
 
@@ -227,14 +228,16 @@ namespace bpc::triage
         fs::path log = projectDir / "Saved" / "Logs" / projectDir.filename();
         log += ".log";
         const auto lines = ReadLines(log);
-        if (lines.empty()) return done(("no log at " + PathUtf8(log) + " (a -nullrhi / -unattended launch may write none)").c_str());
+        if (lines.empty()) return done(("no log at " + reportPaths(log) + " (a -nullrhi / -unattended launch may write none)").c_str());
 
         Dump d;
-        if (!LastDump(lines, d)) return done(("the log has no ****DumpDependencies block: " + PathUtf8(log)).c_str());
-        out += "log     : " + PathUtf8(log) + "  (last dependency dump at line " + std::to_string(d.line + 1) + ", "
+        if (!LastDump(lines, d)) return done(("the log has no ****DumpDependencies block: " + reportPaths(log)).c_str());
+        out += "log     : " + reportPaths(log) + "  (last dependency dump at line " + std::to_string(d.line + 1) + ", "
              + std::to_string(d.after) + " line(s) before the end)\n";
         out += "creating: " + d.exportPath + "\n";
-        out += "in file : " + d.linker + "\n";
+        // Preserve the virtual package identity, not an absolute linker filename.
+        const auto linkedPackage = PackageOf(d.linker, project);
+        out += "in file : " + (StartsWith(linkedPackage, "/Game/") ? linkedPackage : reportPaths.Text(d.linker)) + "\n";
         for (const auto& m : d.missing) out += "missing : " + m + "\n";
         if (!Matches(d, super, created))
             return done(("the log's last dependency dump is not for " + created + " / " + super + ", so it is context only").c_str());
@@ -276,13 +279,13 @@ namespace bpc::triage
             }
         }
 
-        out += "paks    : (searched " + PathUtf8(projectDir / "Content" / "Paks") + ", " + PathUtf8(projectDir / "Mods")
+        out += "paks    : (searched " + reportPaths(projectDir / "Content" / "Paks") + ", " + reportPaths(projectDir / "Mods")
              + (extraPaks.empty() ? "" : " and the cfg's `paks`") + ")\n";
         for (const auto& pkg : packages)
         {
             out += "  " + pkg + "\n";
             if (found[pkg].empty()) out += "      (in no pak found here)\n";
-            for (const auto& pak : found[pkg]) out += "      " + pak + "\n";
+            for (const auto& pak : found[pkg]) out += "      " + reportPaths.Text(pak) + "\n";
         }
 
         const std::string& missing = d.missing.empty() ? std::string("?") : d.missing.front();
@@ -328,7 +331,7 @@ namespace bpc::triage
             std::string text;
             try { text = Run(message, gameExe, extraPaks); }
             catch (const std::exception& e) { text = std::string(kLoadMarker) + "\nno verdict: triage failed: " + e.what() + "\n\n"; }
-            out << text;
+            out << shared::RedactReportText(std::move(text));
             out.flush();
             if (!out) return false;
         }

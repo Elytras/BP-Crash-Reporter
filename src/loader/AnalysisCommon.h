@@ -5,6 +5,9 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <map>
+#include <initializer_list>
+#include "../ReportPrivacy.h"
 #include <string>
 #include <string_view>
 #include <vector>
@@ -20,6 +23,34 @@ inline std::string PathUtf8(const fs::path& path) {
     const auto text = path.u8string();
     return std::string(text.begin(), text.end());
 }
+inline std::string RedactReportText(std::string text) {
+    text.resize(privacy::RedactInPlace(text.data(), text.size()));
+    return text;
+}
+
+// Never serialize a caller-controlled filesystem path (including its basename).
+// Aliases distinguish physical files within a diagnostic section, without
+// exposing path components or a reversible/guessable path hash.
+class ReportPaths {
+    std::string section_;
+    std::map<std::string, std::string> aliases_;
+public:
+    explicit ReportPaths(std::string_view section) : section_(section) {}
+    std::string Text(std::string path) {
+        if (path.empty()) return {};
+        const auto existing = aliases_.find(path);
+        if (existing != aliases_.end()) return existing->second;
+        const auto lower = Lower(path);
+        std::string alias = "local-file-" + section_ + "-" + std::to_string(aliases_.size() + 1);
+        for (const std::string_view suffix : {".pak", ".zip", ".log", ".json", ".pdb", ".uasset", ".uexp", ".umap"}) {
+            if (lower.ends_with(suffix)) { alias += suffix; break; }
+        }
+        aliases_.emplace(std::move(path), alias);
+        return alias;
+    }
+    std::string operator()(const fs::path& path) { return Text(PathUtf8(path)); }
+};
+
 inline fs::path ProjectDir(const fs::path& exe) {
     const auto bin = exe.parent_path().parent_path();
     return Lower(PathUtf8(bin.filename())) == "binaries" ? bin.parent_path() : fs::path{};

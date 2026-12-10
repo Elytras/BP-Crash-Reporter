@@ -425,6 +425,8 @@ void TestMintfixedContext()
         // reveal the precise ZIP member that supplied the class.
         CHECK(result.find(".zip_member       : mods/packed.pak") != std::string::npos);
         CHECK(result.find("Direct PAK") != std::string::npos);
+        CHECK(result.find("local-file-attribution-") != std::string::npos);
+        CHECK(result.find(shared::PathUtf8(temp)) == std::string::npos);
         CHECK(result.find("verification.pak_names") == std::string::npos);
         CHECK(result.find("symbols.function.mod_hits") == std::string::npos);
         CHECK(result.find("target_class_name") == std::string::npos);
@@ -795,7 +797,8 @@ void TestPakCompatibility()
     CHECK(has(stale, "stale_copy[1].relation     : named_by_target_class"));
     CHECK(has(stale, "stale_copy[2].package      : fsd/content/a/bp_other"));
     CHECK(has(stale, "stale_copy[2].relation     : not_named_by_target_class"));
-    CHECK(has(stale, "Old_P.pak"));
+    CHECK(has(stale, "local-file-compat-1.pak"));
+    CHECK(!has(stale, "Old_P.pak"));
     CHECK(has(stale, "verdict                   : stale_copy\n"));
     CHECK(stale.find("--- blueprint compatibility") == stale.rfind("--- blueprint compatibility"));
 
@@ -1660,8 +1663,39 @@ void TestStaticBytecode()
 }
 
 
+void TestReportPrivacy()
+{
+    using shared::RedactReportText;
+    CHECK(RedactReportText(R"(C:\Users\Full Name\Private 123\My Name.pak)") == "***");
+    CHECK(RedactReportText("Z:/home/deck/private folder/secret.pak") == "***");
+    CHECK(RedactReportText(R"(\\server\personal share\secret.pak)") == "***");
+    CHECK(RedactReportText(R"(\\?\C:\Users\Private\file.pak)") == "***");
+    CHECK(RedactReportText("/home/deck/Private Folder/secret.pak") == "***");
+    CHECK(RedactReportText("file:///home/deck/secret.pak") == "***");
+    CHECK(RedactReportText(R"(assert  : Fatal error: [File:C:\Build Private\Source.cpp] [Line: 3159] Could not find SuperStruct X to create Y)") ==
+          "assert  : Fatal error: [File:***] [Line: 3159] Could not find SuperStruct X to create Y");
+    CHECK(RedactReportText("assert  : [File:Unknown] [Line: 1] Failed to find function F") ==
+          "assert  : [File:Unknown] [Line: 1] Failed to find function F");
+    CHECK(RedactReportText(R"(local = "C:\Users\Private\file.txt")") == R"(local = "***")");
+    CHECK(RedactReportText("#0 /Game/A/B.B_C:ExecuteUbergraph\n/Engine/Transient\n/Script/CoreUObject\n/Plugin/Asset\nhttps://mod.io/g/drg/m/example\n../../../FSD/Content/A.uasset") ==
+          "#0 /Game/A/B.B_C:ExecuteUbergraph\n/Engine/Transient\n/Script/CoreUObject\n/Plugin/Asset\nhttps://mod.io/g/drg/m/example\n../../../FSD/Content/A.uasset");
+    CHECK(RedactReportText("C:/private\nD:/other\nnative context") == "***\n***\nnative context");
+    CHECK(RedactReportText("X:/") == "***");
+    CHECK(RedactReportText("[File:X] [Line: 1]") == "[File:*] [Line: 1]");
+    shared::ReportPaths aliases("test");
+    const auto first = aliases.Text("C:/Full Name/secret file.pak");
+    CHECK(first == "local-file-test-1.pak");
+    CHECK(aliases.Text("C:/Full Name/secret file.pak") == first);
+    CHECK(aliases.Text("/unusual/root/another secret.pak") == "local-file-test-2.pak");
+    CHECK(aliases.Text("relative private name.zip") == "local-file-test-3.zip");
+    CHECK(aliases.Text("C:/private/foo.address") == "local-file-test-4");
+    CHECK(aliases.Text("").empty());
+    std::printf("report privacy ok\n");
+}
+
 int main()
 {
+    TestReportPrivacy();
     TestStaticBytecode();
     TestBitfix();
     TestBlueprintRefs();

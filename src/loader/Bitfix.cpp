@@ -218,7 +218,7 @@ namespace bpc::bitfix
         const std::string section = Section(ReadLines(report), ReadLines(log));
         if (section.empty()) return true;
         std::ofstream out(report, std::ios::binary | std::ios::app);
-        out << section;
+        out << shared::RedactReportText(section);
         out.flush();
         return static_cast<bool>(out);
     }

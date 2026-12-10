@@ -153,7 +153,7 @@ namespace
                 if (!p_SymSrvGetFileIndexInfoW(pdb, &got, 0) || !SameIndex(want, got))
                 {
                     const size_t used = ::strlen(why);
-                    ::_snprintf_s(why + used, whyCap - used, _TRUNCATE, "; skipped %ls (built for another exe)", pdb);
+                    ::_snprintf_s(why + used, whyCap - used, _TRUNCATE, "; skipped PDB (built for another exe)");
                     continue;
                 }
             }
@@ -310,9 +310,9 @@ bool bpc::sym::Init()
         SymAt(plat::ModuleBase() + 0x1000, &disp, si);
     }
 
-    ::_snprintf_s(g_status, _TRUNCATE, "symbols: ready -- main module: %s%s%ls%s%s",
+    ::_snprintf_s(g_status, _TRUNCATE, "symbols: ready -- main module: %s%s%s",
                 SymTypeName(reinterpret_cast<DWORD64>(plat::ModuleBase())),
-                pdb ? " (loaded by explicit path: " : "", pdb ? pdb : L"", pdb ? ")" : "", why);
+                pdb ? " (loaded by explicit path)" : "", why);
     g_ready = true;
     return true;
 }
