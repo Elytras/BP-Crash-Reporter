@@ -226,7 +226,6 @@ namespace bpc::triage
 
     std::string Run(const std::string& assertMessage, const fs::path& gameExe, const std::vector<fs::path>& extraPaks)
     {
-        shared::ReportPaths reportPaths("load");
         std::string out = "--- load triage (written by bpcrash.exe after the game exited) ---\n";
         const auto done = [&](const char* why) { return out + "no verdict: " + why + "\n\n"; };
 
@@ -236,6 +235,7 @@ namespace bpc::triage
 
         const fs::path projectDir = ProjectDir(gameExe);
         if (projectDir.empty()) return done("the game exe is not in <Project>/Binaries/<Platform>/, so its log is not known");
+        const shared::ReportPaths reportPaths(projectDir);
         // PathUtf8, never path::string(): MSVC's throws on a character the ANSI code page lacks.
         const std::string project = PathUtf8(projectDir.filename());
         fs::path log = projectDir / "Saved" / "Logs" / projectDir.filename();
@@ -248,8 +248,12 @@ namespace bpc::triage
         out += "log     : " + reportPaths(log) + "  (last dependency dump at line " + std::to_string(d.line + 1) + ", "
              + std::to_string(d.after) + " line(s) before the end)\n";
         const auto displayObject = [&](const std::string& object) {
-            if (StartsWith(object, "/Game/") || StartsWith(object, "/Engine/") ||
-                StartsWith(object, "/Script/")) return object;
+            // The engine also uses arbitrary plugin mount names in object paths.
+            // Keep their identities, but not host paths mistakenly logged here.
+            if (object == "?" || (object.starts_with("/") && !object.starts_with("//") &&
+                !privacy::PathStart(object, 0) &&
+                object.find_first_not_of("/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.:-") ==
+                    std::string::npos)) return object;
             return reportPaths.Text(object);
         };
         out += "creating: " + displayObject(d.exportPath) + "\n";
@@ -304,11 +308,7 @@ namespace bpc::triage
 
         out += "paks    : (searched " + reportPaths(projectDir / "Content" / "Paks") + ", " + reportPaths(projectDir / "Mods")
              + (extraPaks.empty() ? "" : " and the cfg's `paks`") + ")\n";
-        const auto displayPackage = [&](const std::string& pkg) {
-            if (StartsWith(pkg, "/Game/") || StartsWith(pkg, "/Engine/") ||
-                StartsWith(pkg, "/Script/") || pkg == "?") return pkg;
-            return reportPaths.Text(pkg);
-        };
+        const auto& displayPackage = displayObject;
         for (const auto& pkg : packages)
         {
             out += "  " + displayPackage(pkg) + "\n";

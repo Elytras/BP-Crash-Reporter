@@ -153,7 +153,9 @@ namespace
                 if (!p_SymSrvGetFileIndexInfoW(pdb, &got, 0) || !SameIndex(want, got))
                 {
                     const size_t used = ::strlen(why);
-                    ::_snprintf_s(why + used, whyCap - used, _TRUNCATE, "; skipped PDB (built for another exe)");
+                    ::_snprintf_s(why + used, whyCap - used, _TRUNCATE,
+                                   "; skipped PDB %s (built for another exe)",
+                                   pdb == cands[0] ? "in symbol cache" : "beside exe");
                     continue;
                 }
             }

@@ -25,10 +25,17 @@ inline bool Boundary(char c) noexcept {
            c == '{' || c == '}' || c == '|' || c == ']';
 }
 inline bool PathStart(std::string_view text, std::size_t i) noexcept {
-    if (i >= text.size() || (i && !Boundary(text[i - 1]))) return false;
+    if (i >= text.size()) return false;
     const auto left = text.size() - i;
-    if (left >= 3 && Alpha(text[i]) && text[i + 1] == ':' && Separator(text[i + 2]))
-        return true;
+    // A drive-qualified absolute path can be embedded in arbitrary text.
+    if (left >= 3 && Alpha(text[i]) && text[i + 1] == ':' && Separator(text[i + 2])) {
+        // The last letter of a multi-letter URL scheme is not a drive letter.
+        // file:// is handled separately at the beginning of the scheme.
+        const bool scheme = i && Alpha(text[i - 1]) && left >= 4 &&
+                            text[i + 2] == '/' && text[i + 3] == '/';
+        if (!scheme) return true;
+    }
+    if (i && !Boundary(text[i - 1])) return false;
     // Root-relative Windows paths, including UNC and extended device paths.
     if (text[i] == '\\' && left >= 2 && !Boundary(text[i + 1])) return true;
     // Drive-relative Windows paths with an explicit directory separator.
@@ -36,13 +43,23 @@ inline bool PathStart(std::string_view text, std::size_t i) noexcept {
         for (auto j = i + 2; j < text.size() && !Boundary(text[j]); ++j)
             if (Separator(text[j])) return true;
     }
-    if (left >= 2 && text[i] == '/' && text[i + 1] == '/' &&
-        (!i || text[i - 1] != ':')) return true;
+    // Forward-slash UNC needs a nonempty host and share. Do not treat
+    // punctuation such as "Skins // Pack" or a web URL as a local path.
+    if (left >= 3 && text[i] == '/' && text[i + 1] == '/' &&
+        (!i || text[i - 1] != ':') && !Boundary(text[i + 2])) {
+        auto hostEnd = i + 2;
+        while (hostEnd < text.size() && !Separator(text[hostEnd]) &&
+               !Boundary(text[hostEnd])) ++hostEnd;
+        if (hostEnd > i + 2 && hostEnd + 1 < text.size() &&
+            Separator(text[hostEnd]) && !Separator(text[hostEnd + 1]) &&
+            !Boundary(text[hostEnd + 1])) return true;
+    }
     if (Starts(text, i, "file://")) return true;
     if (Starts(text, i, "..\\") || Starts(text, i, ".\\") ||
         Starts(text, i, "~\\") || Starts(text, i, "~/") ||
         Starts(text, i, "%userprofile%\\") || Starts(text, i, "%userprofile%/") ||
-        Starts(text, i, "%appdata%\\") || Starts(text, i, "%localappdata%\\") ||
+        Starts(text, i, "%appdata%\\") || Starts(text, i, "%appdata%/") ||
+        Starts(text, i, "%localappdata%\\") || Starts(text, i, "%localappdata%/") ||
         Starts(text, i, "$home/") || Starts(text, i, "${home}/")) return true;
     // Do not mistake Unreal virtual package roots (/Game, /Engine, /Script,
     // arbitrary plugin mounts) or web URLs for Unix filesystem paths.
@@ -51,7 +68,7 @@ inline bool PathStart(std::string_view text, std::size_t i) noexcept {
         "/var/", "/tmp/", "/private/", "/opt/", "/usr/", "/etc/",
         "/volumes/", "/srv/", "/nix/", "/snap/", "/app/", "/data/"
     };
-    for (auto root : roots) if (Starts(text, i, root)) return true;
+    for (auto root : roots) if (text.substr(i).starts_with(root)) return true;
     return false;
 }
 inline std::size_t LineEnd(std::string_view text, std::size_t at) noexcept {

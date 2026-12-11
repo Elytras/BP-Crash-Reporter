@@ -174,7 +174,7 @@ std::string AnalyzeMintfixed(const mintfixed::LoadedContext& loaded,
                              const std::string& report, const fs::path& gameExe,
                              const mintfixed::LoadedOwnership& ownership) {
     std::ostringstream out;
-    shared::ReportPaths reportPaths("attribution");
+    shared::ReportPaths reportPaths(shared::ProjectDir(gameExe));
     out << "\n" << kMintfixedMarker << "\n";
     if (!loaded.valid) {
         out << (loaded.stale ? "status                  : stale_context\n"
@@ -941,7 +941,7 @@ std::string AnalyzeStaticSymbols(const std::string& report, const fs::path& game
                std::tie(b.frame, b.pak, b.function, b.diskOffset);
     });
     std::ostringstream out;
-    shared::ReportPaths reportPaths("static");
+    shared::ReportPaths reportPaths(shared::ProjectDir(gameExe));
     out << "\n" << kSymbolsMarker << "\n";
     out << "analysis.mode             : ue4_27_resource_maps\n";
     out << "analysis.coverage         : " << headerCoverage << "\n";
@@ -1212,7 +1212,7 @@ std::string AnalyzePaks(const std::string& report, const fs::path& gameExe, cons
     if (!missingFunction && !missingSuper) return {};
 
     std::ostringstream out;
-    shared::ReportPaths reportPaths("compat");
+    shared::ReportPaths reportPaths(shared::ProjectDir(gameExe));
     const fs::path gamePak = shared::VanillaPakPath(gameExe);
     const auto paks = OtherPaks(gameExe, extraPaks);
     const auto merged = shared::ProjectDir(gameExe) / "Content" / "Paks" / "mods_P.pak";

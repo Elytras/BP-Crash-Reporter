@@ -29,6 +29,26 @@ constexpr std::size_t kMaxTotalPackages = 300000;
 constexpr unsigned kMaxDepth = 24;
 constexpr std::size_t kMaxObjectFields = 128;
 
+// Preserve the parser's byte offset and a fixed diagnostic category without
+// copying its message: what() can include arbitrary manifest input.
+std::string JsonError(const Json::exception& error) {
+    std::string detail = "error " + std::to_string(error.id);
+    if (const auto* parse = dynamic_cast<const Json::parse_error*>(&error)) {
+        detail += ", byte " + std::to_string(parse->byte);
+        const std::string_view message(parse->what());
+        // Only emit fixed vocabulary, not the surrounding input/token excerpt.
+        if (message.find("unexpected end of input") != std::string_view::npos)
+            detail += ", unexpected end of input";
+        else if (message.find("invalid string") != std::string_view::npos)
+            detail += ", invalid string";
+        else if (message.find("invalid number") != std::string_view::npos)
+            detail += ", invalid number";
+        else
+            detail += ", malformed JSON";
+    }
+    return detail;
+}
+
 // Keep the constraints of the former parser, but delegate JSON lexing,
 // Unicode escapes, string decoding, and number parsing to nlohmann/json.
 // A callback is needed because the library normally accepts duplicate keys.
@@ -277,7 +297,7 @@ LoadedContext Load(const fs::path& gameExe) {
         result.valid = true;
     } catch (const Json::exception& e) {
         // JSON errors can quote arbitrary manifest input, including private paths.
-        result.error = "invalid manifest JSON (error " + std::to_string(e.id) + ")";
+        result.error = "invalid manifest JSON (" + JsonError(e) + ")";
     } catch (const std::exception& e) { result.error = shared::ReportError(e); }
     return result;
 }
@@ -458,7 +478,7 @@ LoadedOwnership LoadOwnership(const fs::path& gameExe, const Context* context) {
         }
         result.valid = true;
     } catch (const Json::exception& e) {
-        result.error = "invalid ownership JSON (error " + std::to_string(e.id) + ")";
+        result.error = "invalid ownership JSON (" + JsonError(e) + ")";
         result.sourceMods.clear();
         result.packages.clear();
     } catch (const std::exception& e) {
