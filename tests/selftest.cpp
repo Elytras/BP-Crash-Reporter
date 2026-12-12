@@ -1732,6 +1732,14 @@ void TestReportPrivacy()
     CHECK(RedactReportText("/Run/Foo /App/Bar /Niagara/Foo.Foo") == "/Run/Foo /App/Bar /Niagara/Foo.Foo");
     CHECK(RedactReportText("x*D:/SteamLibrary/secret.pak") == "x****");
     CHECK(RedactReportText("path.E:/Games/secret.pak") == "path.***");
+    CHECK(RedactReportText("Script Msg:/Game/Foo/BP_A.BP_A_C") ==
+          "Script Msg:/Game/Foo/BP_A.BP_A_C");
+    CHECK(RedactReportText("Error:/Game/Foo.Foo") == "Error:/Game/Foo.Foo");
+    CHECK(RedactReportText(R"(Pickaxe:\Parts)") == R"(Pickaxe:\Parts)");
+    CHECK(RedactReportText("1D:/Game/Foo") == "1D:/Game/Foo");
+    CHECK(RedactReportText(R"(path.E:\Games\secret.pak)") == "path.***");
+    CHECK(RedactReportText(R"(path: \Private\secret.pak)") == "path: ***");
+    CHECK(RedactReportText(R"(path:\\host\share\secret.pak)") == "path:***");
     CHECK(RedactReportText("%APPDATA%/secret.pak") == "***");
     CHECK(RedactReportText("%LOCALAPPDATA%/secret.pak") == "***");
     CHECK(RedactReportText("https://mod.io/g/drg/m/example") == "https://mod.io/g/drg/m/example");

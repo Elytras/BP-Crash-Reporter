@@ -9,6 +9,9 @@ inline bool Separator(char c) noexcept { return c == '/' || c == '\\'; }
 inline bool Alpha(char c) noexcept {
     return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
 }
+inline bool Alnum(char c) noexcept {
+    return Alpha(c) || (c >= '0' && c <= '9');
+}
 inline char LowerAscii(char c) noexcept {
     return c >= 'A' && c <= 'Z' ? static_cast<char>(c + ('a' - 'A')) : c;
 }
@@ -27,17 +30,18 @@ inline bool Boundary(char c) noexcept {
 inline bool PathStart(std::string_view text, std::size_t i) noexcept {
     if (i >= text.size()) return false;
     const auto left = text.size() - i;
-    // A drive-qualified absolute path can be embedded in arbitrary text.
-    if (left >= 3 && Alpha(text[i]) && text[i + 1] == ':' && Separator(text[i + 2])) {
-        // The last letter of a multi-letter URL scheme is not a drive letter.
-        // file:// is handled separately at the beginning of the scheme.
-        const bool scheme = i && Alpha(text[i - 1]) && left >= 4 &&
-                            text[i + 2] == '/' && text[i + 3] == '/';
-        if (!scheme) return true;
-    }
+    // Accept punctuation before a drive letter, but not the end of a word
+    // or URL scheme (e.g. Error:/Game or https://).
+    if (left >= 3 && Alpha(text[i]) && text[i + 1] == ':' &&
+        Separator(text[i + 2]) && (!i || !Alnum(text[i - 1]))) return true;
     if (i && !Boundary(text[i - 1])) return false;
     // Root-relative Windows paths, including UNC and extended device paths.
-    if (text[i] == '\\' && left >= 2 && !Boundary(text[i + 1])) return true;
+    if (text[i] == '\\' && left >= 2 && !Boundary(text[i + 1])) {
+        // A single backslash attached to a word label is not sufficient
+        // evidence of a path (e.g. Pickaxe:\Parts). Still recognize UNC.
+        if (text[i + 1] == '\\' || i < 2 || text[i - 1] != ':' ||
+            !Alnum(text[i - 2])) return true;
+    }
     // Drive-relative Windows paths with an explicit directory separator.
     if (left >= 3 && Alpha(text[i]) && text[i + 1] == ':') {
         for (auto j = i + 2; j < text.size() && !Boundary(text[j]); ++j)
