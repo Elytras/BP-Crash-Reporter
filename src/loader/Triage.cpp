@@ -127,11 +127,24 @@ namespace bpc::triage
     std::string PackageOf(std::string_view path, std::string_view project)
     {
         if (StartsWith(path, "/Game/")) return std::string(path.substr(0, path.find_first_of(".:")));
+        // Accept Windows separators too, and require a complete project
+        // directory component rather than a substring of a private path.
+        std::string normalized(path);
+        std::replace(normalized.begin(), normalized.end(), '\\', '/');
         const std::string content = std::string(project) + "/Content/";
-        const auto at = path.find(content);
-        if (at == std::string_view::npos) return std::string(path);
-        auto rest = path.substr(at + content.size());
-        return "/Game/" + std::string(rest.substr(0, rest.rfind('.')));
+        const auto at = normalized.rfind(content);
+        if (at == std::string::npos || (at && normalized[at - 1] != '/'))
+            return std::string(path);
+        const std::string_view rest(normalized.data() + at + content.size(),
+                                    normalized.size() - at - content.size());
+        const auto dot = rest.rfind('.');
+        if (dot == std::string_view::npos || rest.substr(0, dot).empty() ||
+            rest.find("..") != std::string_view::npos ||
+            rest.find_first_of("\\:\r\n\t") != std::string_view::npos ||
+            rest.substr(0, dot).find('.') != std::string_view::npos ||
+            !(rest.ends_with(".uasset") || rest.ends_with(".umap") || rest.ends_with(".uexp")))
+            return std::string(path);
+        return "/Game/" + std::string(rest.substr(0, dot));
     }
 
     /*
@@ -222,25 +235,41 @@ namespace bpc::triage
 
         const fs::path projectDir = ProjectDir(gameExe);
         if (projectDir.empty()) return done("the game exe is not in <Project>/Binaries/<Platform>/, so its log is not known");
+        const shared::ReportPaths reportPaths(projectDir);
         // PathUtf8, never path::string(): MSVC's throws on a character the ANSI code page lacks.
         const std::string project = PathUtf8(projectDir.filename());
         fs::path log = projectDir / "Saved" / "Logs" / projectDir.filename();
         log += ".log";
         const auto lines = ReadLines(log);
-        if (lines.empty()) return done(("no log at " + PathUtf8(log) + " (a -nullrhi / -unattended launch may write none)").c_str());
+        if (lines.empty()) return done(("no log at " + reportPaths(log) + " (a -nullrhi / -unattended launch may write none)").c_str());
 
         Dump d;
-        if (!LastDump(lines, d)) return done(("the log has no ****DumpDependencies block: " + PathUtf8(log)).c_str());
-        out += "log     : " + PathUtf8(log) + "  (last dependency dump at line " + std::to_string(d.line + 1) + ", "
+        if (!LastDump(lines, d)) return done(("the log has no ****DumpDependencies block: " + reportPaths(log)).c_str());
+        out += "log     : " + reportPaths(log) + "  (last dependency dump at line " + std::to_string(d.line + 1) + ", "
              + std::to_string(d.after) + " line(s) before the end)\n";
-        out += "creating: " + d.exportPath + "\n";
-        out += "in file : " + d.linker + "\n";
-        for (const auto& m : d.missing) out += "missing : " + m + "\n";
+        const auto displayObject = [&](const std::string& object) {
+            // The engine also uses arbitrary plugin mount names in object paths.
+            // Keep their identities, but not host paths mistakenly logged here.
+            if (object == "?" || (object.starts_with("/") && !object.starts_with("//") &&
+                !privacy::PathStart(object, 0) &&
+                object.find_first_not_of("/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.:-") ==
+                    std::string::npos)) return object;
+            return reportPaths.Text(object);
+        };
+        out += "creating: " + displayObject(d.exportPath) + "\n";
+        // Preserve the virtual package identity, not an absolute linker filename.
+        const auto linkedPackage = PackageOf(d.linker, project);
+        out += "in file : " + (StartsWith(linkedPackage, "/Game/") ? linkedPackage : reportPaths.Text(d.linker)) + "\n";
+        for (const auto& m : d.missing) out += "missing : " + displayObject(m) + "\n";
         if (!Matches(d, super, created))
             return done(("the log's last dependency dump is not for " + created + " / " + super + ", so it is context only").c_str());
 
+        // An unrecognized linker path may be an arbitrary host filename, not a package.
+        if (!StartsWith(linkedPackage, "/Game/"))
+            return done("the linker did not resolve to a game package");
+
         // The packages to look for, child first.
-        std::vector<std::string> packages{ PackageOf(d.linker, project) };
+        std::vector<std::string> packages{ linkedPackage };
         for (const auto& m : d.missing)
             if (std::find(packages.begin(), packages.end(), PackageOf(m, project)) == packages.end())
                 packages.push_back(PackageOf(m, project));
@@ -248,6 +277,7 @@ namespace bpc::triage
         std::map<std::string, std::string> want;   // lowercased pak path -> package
         for (const auto& pkg : packages)
         {
+            if (!StartsWith(pkg, "/Game/")) continue;
             const std::string rel = Lower(project + "/Content/" + pkg.substr(6));
             want[rel + ".uasset"] = want[rel + ".umap"] = pkg;
         }
@@ -276,13 +306,14 @@ namespace bpc::triage
             }
         }
 
-        out += "paks    : (searched " + PathUtf8(projectDir / "Content" / "Paks") + ", " + PathUtf8(projectDir / "Mods")
+        out += "paks    : (searched " + reportPaths(projectDir / "Content" / "Paks") + ", " + reportPaths(projectDir / "Mods")
              + (extraPaks.empty() ? "" : " and the cfg's `paks`") + ")\n";
+        const auto& displayPackage = displayObject;
         for (const auto& pkg : packages)
         {
-            out += "  " + pkg + "\n";
+            out += "  " + displayPackage(pkg) + "\n";
             if (found[pkg].empty()) out += "      (in no pak found here)\n";
-            for (const auto& pak : found[pkg]) out += "      " + pak + "\n";
+            for (const auto& pak : found[pkg]) out += "      " + reportPaths.Text(pak) + "\n";
         }
 
         const std::string& missing = d.missing.empty() ? std::string("?") : d.missing.front();
@@ -300,7 +331,7 @@ namespace bpc::triage
 
         out += std::string(function ? ", which the parent class as loaded does not have"
                                     : ", which was not created (its package failed to load, or no longer holds it)")
-             + ".\n          Parent package: " + parent
+             + ".\n          Parent package: " + displayPackage(parent)
              + ". The two usually come from different builds: a Blueprint cooked against another version of its\n"
                "          parent, or a pak that replaced the parent. Update or remove the mod that ships the first package,\n"
                "          or the one that replaced the second (the paks above).\n\n";
@@ -327,8 +358,8 @@ namespace bpc::triage
             // Nothing up to wmain catches, and a throw here would end the watch loop.
             std::string text;
             try { text = Run(message, gameExe, extraPaks); }
-            catch (const std::exception& e) { text = std::string(kLoadMarker) + "\nno verdict: triage failed: " + e.what() + "\n\n"; }
-            out << text;
+            catch (const std::exception& e) { text = std::string(kLoadMarker) + "\nno verdict: triage failed: " + shared::ReportError(e) + "\n\n"; }
+            out << shared::RedactReportText(std::move(text));
             out.flush();
             if (!out) return false;
         }

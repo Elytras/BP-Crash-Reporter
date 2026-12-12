@@ -166,6 +166,30 @@ self-test for each of the five resolutions, so you can see what the tool found. 
   [+] ProcessLocal     +0x1A4F0C0
 ```
 
+### Local path privacy
+
+Crash reports and status files redact recognized local filesystem paths before
+writing them. Post-exit analysis displays filesystem paths relative to the
+game project (e.g. `Content/Paks/mods_P.pak` or `Mods/Foo/Foo_P.pak`) when
+inside that project, and the basename otherwise. This preserves the PAK name
+needed to identify a broken mod and the content-addressed cache filename
+needed to identify a downloaded version. Unreal package paths, mod names,
+ZIP member names, line numbers and diagnostic verdicts remain available.
+The actual filesystem paths used for opening files and resolving symbols
+are unchanged.
+
+Free-form text uses conservative recognition of Windows drive/UNC paths, file
+URLs, root-relative Windows paths, drive-relative paths with directory
+separators, common home-directory shorthands and POSIX roots; an unquoted
+path may cause the rest of that line to be omitted. Filesystem errors omit
+the exception's embedded paths, and JSON errors omit potentially sensitive
+input excerpts while retaining the parse error ID and byte offset.
+This is path redaction, not a guarantee of anonymity: retained filenames,
+project-relative directory names, arbitrary relative paths, unusual POSIX
+roots, mod names, Blueprint strings, module names and other values can still
+contain personal information. Review reports before
+sharing. Previously generated files are not retroactively modified.
+
 ## Pointing it at another game
 
 Change the one line in `bpcrash.cfg`.
@@ -322,12 +346,14 @@ The main module's PDB is looked for in two places, in this order:
 When the exe carries an RSDS record (DRG's does), a PDB is loaded only if its GUID and age match it,
 and `SYMOPT_LOAD_ANYTHING` is switched off so dbghelp's own search cannot take a mismatched one
 either. A PDB left over from the previous game build would otherwise name every frame wrong. A
-skipped file is named on the startup line (`skipped ... (built for another exe)`) and frames fall
+skipped candidate is identified on the startup line (`skipped PDB in symbol cache`
+or `skipped PDB beside exe`, followed by `(built for another exe)`) and frames fall
 back to module+RVA. An exe with no RSDS record has nothing to compare against, so `<GameName>.pdb`
 is loaded on trust with `SYMOPT_LOAD_ANYTHING`, as before.
 
 Either way the PDB is loaded with an explicit `SymLoadModuleExW`, the `.pdb` as the image name,
-bound to the module's real base. The startup line says which file it loaded and what dbghelp ended
+bound to the module's real base. The startup line says whether a PDB was loaded by explicit path
+and what dbghelp ended
 up with for the main module, so you can tell a loaded PDB from a silently absent one.
 
 The search path is set explicitly to the exe's directory plus the DLL's, and does *not* inherit

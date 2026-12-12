@@ -129,6 +129,7 @@ std::map<std::string, Candidate> FindCandidates(const std::string& report, const
 }
 
 std::string SafeText(std::string value, std::size_t limit = 256) {
+    value = shared::RedactReportText(std::move(value));
     if (value.size() > limit) value.resize(limit);
     for (char& c : value) if (static_cast<unsigned char>(c) < 32 || c == 127) c = ' ';
     return value;
@@ -173,6 +174,7 @@ std::string AnalyzeMintfixed(const mintfixed::LoadedContext& loaded,
                              const std::string& report, const fs::path& gameExe,
                              const mintfixed::LoadedOwnership& ownership) {
     std::ostringstream out;
+    shared::ReportPaths reportPaths(shared::ProjectDir(gameExe));
     out << "\n" << kMintfixedMarker << "\n";
     if (!loaded.valid) {
         out << (loaded.stale ? "status                  : stale_context\n"
@@ -198,7 +200,7 @@ std::string AnalyzeMintfixed(const mintfixed::LoadedContext& loaded,
     const auto candidates = FindCandidates(report, project);
     const auto failure = blueprint::ParseFailure(report, project);
     const bool missingFunction = !failure.functionName.empty();
-    out << "context.path              : " << SafeText(PathUtf8(loaded.source), 1024) << "\n";
+    out << "context.path              : " << reportPaths(loaded.source) << "\n";
     out << "context.generated_unix_ms : " << context.generatedUnixMs << "\n";
     out << "context.schema_version   : " << context.schemaVersion << "\n";
     out << "context.installed_mods    : " << context.installedMods.size() << "\n";
@@ -328,7 +330,7 @@ std::string AnalyzeMintfixed(const mintfixed::LoadedContext& loaded,
             out << source << "mod              : " << SafeText(hit.mod->name) << "\n";
             out << source << "provider         : " << SafeText(hit.mod->provider, 40) << "\n";
             out << source << "integration_order: " << hit.mod->integrationOrder << "\n";
-            out << source << "archive          : " << SafeText(PathUtf8(hit.mod->archive.path), 1024) << "\n";
+            out << source << "archive          : " << reportPaths(hit.mod->archive.path) << "\n";
             if (!hit.member.empty()) {
                 out << source << "zip_member       : " << SafeText(hit.member, 512) << "\n";
                 if (ownership.Find(key))
@@ -359,7 +361,7 @@ std::string AnalyzeMintfixed(const mintfixed::LoadedContext& loaded,
             const auto prefix = "class[" + std::to_string(++candidateIndex) + "].";
             out << prefix << "package           : " << SafeText(key, 512) << "\n";
             out << prefix << "source            : vanilla\n";
-            out << prefix << "archive           : " << SafeText(path, 1024) << "\n";
+            out << prefix << "archive           : " << reportPaths.Text(path) << "\n";
             out << prefix << "evidence          : pak_index_filename\n";
         }
         for (const auto& [order, evidence] : blueprintHits) {
@@ -939,6 +941,7 @@ std::string AnalyzeStaticSymbols(const std::string& report, const fs::path& game
                std::tie(b.frame, b.pak, b.function, b.diskOffset);
     });
     std::ostringstream out;
+    shared::ReportPaths reportPaths(shared::ProjectDir(gameExe));
     out << "\n" << kSymbolsMarker << "\n";
     out << "analysis.mode             : ue4_27_resource_maps\n";
     out << "analysis.coverage         : " << headerCoverage << "\n";
@@ -1044,7 +1047,7 @@ std::string AnalyzeStaticSymbols(const std::string& report, const fs::path& game
         const auto prefix = std::string(isGenerated ? "generated_match[" : "symbol_match[") +
             std::to_string(++index) + "].";
         out << prefix << "package : " << SafeText(hit.package, 512) << "\n";
-        out << prefix << "pak     : " << SafeText(PathUtf8(hit.pak), 1024) << "\n";
+        out << prefix << "pak     : " << reportPaths(hit.pak) << "\n";
         ownershipLines(prefix, hit.package, hit.merged);
         if (hit.merged) {
             const auto possible = possibleSources.find(hit.package);
@@ -1108,7 +1111,7 @@ std::string AnalyzeStaticSymbols(const std::string& report, const fs::path& game
         const auto prefix = "frame_map[" + std::to_string(i + 1) + "].";
         out << prefix << "frame         : " << mapping.frame << "\n";
         out << prefix << "function      : " << SafeText(mapping.function, 512) << "\n";
-        out << prefix << "pak           : " << SafeText(PathUtf8(mapping.pak), 1024) << "\n";
+        out << prefix << "pak           : " << reportPaths(mapping.pak) << "\n";
         out << prefix << "opcode        : " << mapping.opcode << "\n";
         out << prefix << "disk_offset   : " << mapping.diskOffset << "\n";
         out << prefix << "memory_offset : " << mapping.memoryOffset << "\n";
@@ -1139,7 +1142,7 @@ std::string AnalyzeStaticSymbols(const std::string& report, const fs::path& game
             std::to_string(++index) + "].";
         represented += write.occurrences;
         out << prefix << "package       : " << SafeText(write.package, 512) << "\n";
-        out << prefix << "pak           : " << SafeText(PathUtf8(write.pak), 1024) << "\n";
+        out << prefix << "pak           : " << reportPaths(write.pak) << "\n";
         out << prefix << "function      : " << SafeText(write.function, 512) << "\n";
         out << prefix << "property_owner: " << SafeText(write.owner, 512) << "\n";
         out << prefix << "property      : " << SafeText(write.property, 512) << "\n";
@@ -1209,6 +1212,7 @@ std::string AnalyzePaks(const std::string& report, const fs::path& gameExe, cons
     if (!missingFunction && !missingSuper) return {};
 
     std::ostringstream out;
+    shared::ReportPaths reportPaths(shared::ProjectDir(gameExe));
     const fs::path gamePak = shared::VanillaPakPath(gameExe);
     const auto paks = OtherPaks(gameExe, extraPaks);
     const auto merged = shared::ProjectDir(gameExe) / "Content" / "Paks" / "mods_P.pak";
@@ -1294,7 +1298,7 @@ std::string AnalyzePaks(const std::string& report, const fs::path& gameExe, cons
                 const auto prefix = "stale_copy[" + std::to_string(i + 1) + "].";
                 related = related || hit.relation != "not_named_by_target_class";
                 out << prefix << "package      : " << SafeText(hit.package, 512) << "\n";
-                out << prefix << "pak          : " << SafeText(PathUtf8(hit.pak), 1024) << "\n";
+                out << prefix << "pak          : " << reportPaths(hit.pak) << "\n";
                 out << prefix << "evidence     : the game's copy names " << SafeText(failure.functionName, 128)
                     << ", the replacement does not\n";
                 out << prefix << "relation     : " << hit.relation << "\n";
@@ -1327,7 +1331,7 @@ std::string AnalyzePaks(const std::string& report, const fs::path& gameExe, cons
                 for (std::size_t i = 0; i < hits.size() && i < kMaxListed; ++i) {
                     const auto prefix = label + "[" + std::to_string(i + 1) + "].";
                     out << prefix << "package      : " << SafeText(hits[i].package, 512) << "\n";
-                    out << prefix << "pak          : " << SafeText(PathUtf8(hits[i].pak), 1024) << "\n";
+                    out << prefix << "pak          : " << reportPaths(hits[i].pak) << "\n";
                     modLines(prefix, hits[i].package, hits[i].pak);
                 }
             };
@@ -1394,7 +1398,7 @@ bool AppendTo(const fs::path& report, const fs::path& gameExe,
             }
             catch (const std::exception& e) {
                 sections += "\n--- mintfixed mod attribution (bpcrash.exe) ---\nstatus       : analysis_failed\nerror.message: ";
-                sections += SafeText(e.what());
+                sections += SafeText(shared::ReportError(e));
                 sections += "\n";
             }
         }
@@ -1409,7 +1413,7 @@ bool AppendTo(const fs::path& report, const fs::path& gameExe,
         if (content.empty()) return true;
         std::ofstream out(report, std::ios::binary | std::ios::app);
         if (!out) return false;
-        out << content;
+        out << shared::RedactReportText(content);
         out.flush();
         return static_cast<bool>(out);
     };
@@ -1423,7 +1427,7 @@ bool AppendTo(const fs::path& report, const fs::path& gameExe,
             sections += AnalyzeStaticSymbols(body, gameExe, extraPaks, ownership, context, staticBudget, hooks);
         } catch (const std::exception& e) {
             sections += "\n" + std::string(kSymbolsMarker) + "\nstatus : analysis_failed\nerror : " +
-                        SafeText(e.what()) + "\n";
+                        SafeText(shared::ReportError(e)) + "\n";
         }
     }
     return append(sections) && bitfixOk && (appended || !sections.empty());

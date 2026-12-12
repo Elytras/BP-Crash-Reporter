@@ -292,6 +292,27 @@ namespace
         CHECK(triage::PackageOf(d.linker, "FSD") == "/Game/M/WBP_Child");
         CHECK(triage::PackageOf(d.missing[0], "FSD") == "/Game/P/WBP_Base");
 
+        // Plugin mount names are virtual paths, not host filesystem paths.
+        namespace fs = std::filesystem;
+        const auto temp = fs::temp_directory_path() / ("bpcrash-plugin-triage-" +
+            std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+        struct Cleanup { fs::path path; ~Cleanup() { std::error_code ec; fs::remove_all(path, ec); } } cleanup{temp};
+        const auto project = temp / "FSD";
+        const auto log = project / "Saved" / "Logs" / "FSD.log";
+        fs::create_directories(log.parent_path());
+        {
+            std::ofstream out(log);
+            out << e << "****DumpDependencies [Dependencies]:\n"
+                << e << "    Export 4 /Game/M/WBP_Child.WBP_Child_C:Setup\n"
+                << e << "    Linker is ../../../FSD/Content/M/WBP_Child.uasset\n"
+                << e << "Missing Dependency, request for /Niagara/Foo.Foo:Setup but it hasn't been created yet.\n";
+        }
+        const auto triaged = triage::Run("Could not find SuperStruct Setup to create Setup",
+            project / "Binaries" / "Win64" / "FSD-Win64-Shipping.exe", {});
+        CHECK(triaged.find("missing : /Niagara/Foo.Foo:Setup") != std::string::npos);
+        CHECK(triaged.find("Saved/Logs/FSD.log") != std::string::npos);
+        CHECK(triaged.find(shared::PathUtf8(temp)) == std::string::npos);
+
         std::vector<std::string> none{ "a", "b" };
         CHECK(!triage::LastDump(none, d));
         std::printf("triage ok\n");
@@ -425,6 +446,9 @@ void TestMintfixedContext()
         // reveal the precise ZIP member that supplied the class.
         CHECK(result.find(".zip_member       : mods/packed.pak") != std::string::npos);
         CHECK(result.find("Direct PAK") != std::string::npos);
+        CHECK(result.find("Binaries/Win64/mintfixed-bpcrash/crash_context.json") != std::string::npos);
+        CHECK(result.find("does-not-exist.pak") != std::string::npos);
+        CHECK(result.find(shared::PathUtf8(temp)) == std::string::npos);
         CHECK(result.find("verification.pak_names") == std::string::npos);
         CHECK(result.find("symbols.function.mod_hits") == std::string::npos);
         CHECK(result.find("target_class_name") == std::string::npos);
@@ -463,6 +487,12 @@ void TestMintfixedContext()
             std::ofstream out(context, std::ios::binary | std::ios::trunc);
             out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
         };
+        writeContext(minimal.substr(0, minimal.size() - 1));
+        const auto truncated = mintfixed::Load(exe);
+        CHECK(!truncated.valid);
+        CHECK(truncated.error.find("byte ") != std::string::npos);
+        CHECK(truncated.error.find("unexpected end of input") != std::string::npos);
+        CHECK(truncated.error.find(shared::PathUtf8(temp)) == std::string::npos);
         writeContext(minimal);
         const auto minimalLoaded = mintfixed::Load(exe);
         CHECK(minimalLoaded.valid);
@@ -795,7 +825,8 @@ void TestPakCompatibility()
     CHECK(has(stale, "stale_copy[1].relation     : named_by_target_class"));
     CHECK(has(stale, "stale_copy[2].package      : fsd/content/a/bp_other"));
     CHECK(has(stale, "stale_copy[2].relation     : not_named_by_target_class"));
-    CHECK(has(stale, "Old_P.pak"));
+    CHECK(has(stale, "Content/Paks/Old_P.pak"));
+    CHECK(!has(stale, shared::PathUtf8(temp)));
     CHECK(has(stale, "verdict                   : stale_copy\n"));
     CHECK(stale.find("--- blueprint compatibility") == stale.rfind("--- blueprint compatibility"));
 
@@ -1660,8 +1691,105 @@ void TestStaticBytecode()
 }
 
 
+void TestReportPrivacy()
+{
+    using shared::RedactReportText;
+    CHECK(RedactReportText(R"(C:\Users\Full Name\Private 123\My Name.pak)") == "***");
+    CHECK(RedactReportText("Z:/home/deck/private folder/secret.pak") == "***");
+    CHECK(RedactReportText(R"(\\server\personal share\secret.pak)") == "***");
+    CHECK(RedactReportText(R"(\\?\C:\Users\Private\file.pak)") == "***");
+    CHECK(RedactReportText("/home/deck/Private Folder/secret.pak") == "***");
+    CHECK(RedactReportText("file:///home/deck/secret.pak") == "***");
+    CHECK(RedactReportText(R"(assert  : Fatal error: [File:C:\Build Private\Source.cpp] [Line: 3159] Could not find SuperStruct X to create Y)") ==
+          "assert  : Fatal error: [File:***] [Line: 3159] Could not find SuperStruct X to create Y");
+    CHECK(RedactReportText("assert  : [File:Unknown] [Line: 1] Failed to find function F") ==
+          "assert  : [File:Unknown] [Line: 1] Failed to find function F");
+    CHECK(RedactReportText(R"(local = "C:\Users\Private\file.txt")") == R"(local = "***")");
+    CHECK(RedactReportText("#0 /Game/A/B.B_C:ExecuteUbergraph\n/Engine/Transient\n/Script/CoreUObject\n/Plugin/Asset\nhttps://mod.io/g/drg/m/example\n../../../FSD/Content/A.uasset") ==
+          "#0 /Game/A/B.B_C:ExecuteUbergraph\n/Engine/Transient\n/Script/CoreUObject\n/Plugin/Asset\nhttps://mod.io/g/drg/m/example\n../../../FSD/Content/A.uasset");
+    CHECK(RedactReportText("C:/private\nD:/other\nnative context") == "***\n***\nnative context");
+    CHECK(RedactReportText("X:/") == "***");
+    CHECK(RedactReportText(R"(C:Private\secret.pak)") == "***");
+    CHECK(RedactReportText(R"(\Private\secret.pak)") == "***");
+    CHECK(RedactReportText(R"(%USERPROFILE%\secret.pak)") == "***");
+    CHECK(RedactReportText("~/private name/secret.pak") == "***");
+    CHECK(RedactReportText("$HOME/private/secret.pak") == "***");
+    CHECK(RedactReportText("|C:/private") == "|***");
+    CHECK(RedactReportText("[File:Unknown] assertion failed") == "[File:Unknown] assertion failed");
+    CHECK(RedactReportText(R"(value = "C:\secret.pak"; next = 7)") == R"(value = "***"; next = 7)");
+    const auto fsError = std::filesystem::filesystem_error(
+        "cannot open", std::filesystem::path("secret relative filename.pak"),
+        std::make_error_code(std::errc::permission_denied));
+    CHECK(shared::ReportError(fsError).find("secret relative filename") == std::string::npos);
+    CHECK(triage::PackageOf(R"(C:\Private\FSD\Content\M\BP.uasset)", "FSD") == "/Game/M/BP");
+    CHECK(triage::PackageOf("C:/Private/NotFSD/Content/M/BP.uasset", "FSD") ==
+          "C:/Private/NotFSD/Content/M/BP.uasset");
+    CHECK(RedactReportText("[File:X] [Line: 1]") == "[File:*] [Line: 1]");
+    CHECK(RedactReportText("Skins // Pack") == "Skins // Pack");
+    CHECK(RedactReportText("//server/share/secret.pak") == "***");
+    CHECK(RedactReportText("#0 /Data/Foo/BP_A.BP_A_C:ExecuteUbergraph_BP_A") ==
+          "#0 /Data/Foo/BP_A.BP_A_C:ExecuteUbergraph_BP_A");
+    CHECK(RedactReportText("/Run/Foo /App/Bar /Niagara/Foo.Foo") == "/Run/Foo /App/Bar /Niagara/Foo.Foo");
+    CHECK(RedactReportText("x*D:/SteamLibrary/secret.pak") == "x****");
+    CHECK(RedactReportText("path.E:/Games/secret.pak") == "path.***");
+    CHECK(RedactReportText("Script Msg:/Game/Foo/BP_A.BP_A_C") ==
+          "Script Msg:/Game/Foo/BP_A.BP_A_C");
+    CHECK(RedactReportText("Error:/Game/Foo.Foo") == "Error:/Game/Foo.Foo");
+    CHECK(RedactReportText(R"(Pickaxe:\Parts)") == R"(Pickaxe:\Parts)");
+    CHECK(RedactReportText("1D:/Game/Foo") == "1D:/Game/Foo");
+    CHECK(RedactReportText(R"(path.E:\Games\secret.pak)") == "path.***");
+    CHECK(RedactReportText(R"(path: \Private\secret.pak)") == "path: ***");
+    CHECK(RedactReportText(R"(path:\\host\share\secret.pak)") == "path:***");
+    CHECK(RedactReportText("%APPDATA%/secret.pak") == "***");
+    CHECK(RedactReportText("%LOCALAPPDATA%/secret.pak") == "***");
+    CHECK(RedactReportText("https://mod.io/g/drg/m/example") == "https://mod.io/g/drg/m/example");
+    CHECK(shared::ReportError(fsError).find("cannot open") != std::string::npos);
+
+    const shared::ReportPaths paths(std::filesystem::path("C:/Full Name/FSD"));
+    CHECK(paths.Text("C:/Full Name/FSD/Content/Paks/mods_P.pak") == "Content/Paks/mods_P.pak");
+    CHECK(paths.Text(R"(c:\full name\fsd\Mods\Foo\Foo_P.pak)") == "Mods/Foo/Foo_P.pak");
+    CHECK(paths.Text("C:/Full Name/FSD/Content/Paks/FSD-WindowsNoEditor.pak") ==
+          "Content/Paks/FSD-WindowsNoEditor.pak");
+    CHECK(paths.Text("C:/Full Name/FSD-other/private/Foo_P.pak") == "Foo_P.pak");
+    CHECK(paths.Text("C:/Full Name/FSD/../private/Foo_P.pak") == "Foo_P.pak");
+    CHECK(paths.Text("/unusual/root/another archive.pak") == "another archive.pak");
+    CHECK(paths.Text("C:/private/cache/abc0123456789") == "abc0123456789");
+    CHECK(paths.Text("relative/name.zip") == "name.zip");
+    CHECK(paths.Text("").empty());
+    const shared::ReportPaths posix(std::filesystem::path("/home/deck/FSD"));
+    CHECK(posix.Text("/home/deck/FSD/Mods/Foo/Foo_P.pak") == "Mods/Foo/Foo_P.pak");
+    CHECK(posix.Text("/home/deck/fsd/private/Foo_P.pak") == "Foo_P.pak");
+
+    // Exercise redaction branches, not just uniformly random bytes. The
+    // generated values contain no line breaks or quote delimiters.
+    constexpr const char* prefixes[] = { "C:/", R"(Z:\)", "//host/share/",
+        R"(\\host\share\)", "/home/deck/", "%APPDATA%/", "%LOCALAPPDATA%/",
+        "file:///mnt/", "~/", "C:private/" };
+    unsigned seed = 0xDEADBEEF;
+    for (unsigned trial = 0; trial < 10000; ++trial) {
+        std::string leaf = "private-";
+        for (unsigned j = 0, len = trial % 64; j < len; ++j) {
+            seed = seed * 1664525u + 1013904223u;
+            leaf += "abcdefghijklmnopqrstuvwxyz0123456789 _-"[(seed >> 16) % 39];
+        }
+        const std::string path = prefixes[trial % (sizeof(prefixes) / sizeof(*prefixes))] +
+                                 leaf + "/file.pak";
+        const std::string input = trial % 2 ?
+            "assert  : [File:" + path + "] [Line: 3159] fatal message" :
+            "path = " + path;
+        const auto redacted = RedactReportText(input);
+        CHECK(redacted.size() <= input.size());
+        CHECK(redacted.find(leaf) == std::string::npos);
+        CHECK(RedactReportText(redacted) == redacted);
+        CHECK(redacted == (trial % 2 ?
+            "assert  : [File:***] [Line: 3159] fatal message" : "path = ***"));
+    }
+    std::printf("report privacy ok\n");
+}
+
 int main()
 {
+    TestReportPrivacy();
     TestStaticBytecode();
     TestBitfix();
     TestBlueprintRefs();
@@ -1678,3 +1806,4 @@ int main()
     std::printf("all ok\n");
     return 0;
 }
+
