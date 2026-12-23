@@ -166,6 +166,12 @@ self-test for each of the five resolutions, so you can see what the tool found. 
   [+] ProcessLocal     +0x1A4F0C0
 ```
 
+`bpcrash.exe --no-selftest-logs` leaves these load-time reports out. `selftest_logs = 0` in
+`bpcrash.cfg` does the same for every run, including the ones `bpcrash-watch` or a mod manager
+starts. The self-test still runs: if one of the five resolutions failed, its report is written all
+the same, and every crash report keeps the result in its header. `bpcrash_status.txt` is written as
+before, except that its last line is just `startup complete`.
+
 ### Local path privacy
 
 Crash reports and status files redact recognized local filesystem paths before

@@ -1,9 +1,10 @@
 /*
 DllMain.cpp
 
-Startup for the injected DLL. Nothing here is interactive: no console, no window, no IPC. The
-only files produced are bpcrash_status.txt (one line per startup phase), the load-time self-test
-report, and a crash report if the game faults. All three are written beside this DLL.
+Startup for the injected DLL. Nothing here is interactive: no console, no window, and one flag from
+the loader (SelftestLogs.h). The only files produced are bpcrash_status.txt (one line per startup
+phase), the load-time self-test report, and a crash report if the game faults. All three are
+written beside this DLL.
 
 The order of the steps in Startup() matters. We arm the crash handler before resolving symbols or
 the engine, because anything that runs ahead of Arm() is a window in which a crash produces
@@ -14,6 +15,7 @@ nothing at all.
 
 #include <cstdio>
 
+#include "../SelftestLogs.h"
 #include "Dump.h"
 #include "Endpoint.h"
 #include "Interceptor.h"
@@ -24,6 +26,8 @@ HMODULE g_SelfModule = nullptr;   // read by Dump.cpp to place every artifact ne
 
 namespace
 {
+    bool g_selftestLogs = true;   // off under bpcrash.exe --no-selftest-logs
+
     void Startup()
     {
         using namespace bpc;
@@ -44,7 +48,7 @@ namespace
         /* A report BEFORE the wait. The wait can last as long as the game takes to boot, and a
            crash during it used to leave no self-test at all -- the one artifact that says how far
            startup got. The final one below supersedes this. */
-        dump::WriteNow("load-time self test (armed, engine not resolved yet)");
+        if (g_selftestLogs) dump::WriteNow("load-time self test (armed, engine not resolved yet)");
 
         /*
         No deadline, by design. A game can take minutes to reach the engine -- a cold shader
@@ -92,10 +96,13 @@ namespace
         }
 
         /* The self-test report is written whether or not resolution succeeded, so a failure
-           shows up as a file on disk rather than as silence. */
-        dump::WriteNow(ok ? "load-time self test (armed)"
-                          : "load-time self test (NOT ARMED -- resolution rejected)");
-        dump::Breadcrumb("self-test report written -- startup complete");
+           shows up as a file on disk rather than as silence. With the logs off, a failure is
+           the only thing that still gets one. */
+        const bool report = g_selftestLogs || !endpoint::Get().Complete();
+        if (report)
+            dump::WriteNow(ok ? "load-time self test (armed)"
+                              : "load-time self test (NOT ARMED -- resolution rejected)");
+        dump::Breadcrumb(report ? "self-test report written -- startup complete" : "startup complete");
     }
 
     DWORD WINAPI Worker(LPVOID)
@@ -116,6 +123,8 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID)
     {
         g_SelfModule = module;
         ::DisableThreadLibraryCalls(module);
+        // Asked here and not in the worker, because the loader lets go once LoadLibrary returns.
+        g_selftestLogs = bpc::selftest_logs::Wanted();
         // The actual work runs on its own thread, off the loader lock.
         ::CloseHandle(::CreateThread(nullptr, 0, &Worker, nullptr, 0, nullptr));
     }

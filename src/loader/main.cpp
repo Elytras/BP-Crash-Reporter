@@ -2,8 +2,8 @@
 main.cpp
 
 The whole loader: read one line of config, then watch for the target process and inject the DLL
-into each one that appears. There is no REPL, no IPC and no command surface, because everything
-the tool does happens inside the injected DLL.
+into each one that appears. There is no REPL and no command surface, because everything the tool
+does happens inside the injected DLL.
 
 It keeps running after the first injection so that restarting the game does not mean restarting
 the loader as well. Close the window, or Ctrl+C, when you are done.
@@ -28,8 +28,12 @@ needs the game gone, so --once, which has left by then, does not do it;
 
 does the same by hand.
 
+--no-selftest-logs leaves out the self-test reports the DLL writes at every game start. The
+self-test still runs, and one that failed is still reported.
+
 	bpcrash.cfg:  paks = D:\more\paks;E:\other    (optional) folders searched besides the game's own
 	bpcrash.cfg:  static_analysis = 1             (optional, off by default; 5 s scan budget)
+	bpcrash.cfg:  selftest_logs = 0               (optional, on by default) --no-selftest-logs for every run
 */
 
 #include <cstdio>
@@ -43,6 +47,7 @@ does the same by hand.
 
 #include <tlhelp32.h>
 
+#include "../SelftestLogs.h"
 #include "resource.h"
 #include "Triage.h"
 
@@ -151,6 +156,11 @@ namespace
         return ReadConfig(cfg, "static_analysis") == "1";
     }
 
+    bool SelftestLogsEnabled(const fs::path& cfg)
+    {
+        return ReadConfig(cfg, "selftest_logs") != "0";
+    }
+
     DWORD FindProcess(const std::wstring& name)
     {
         HANDLE snap = ::CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
@@ -197,7 +207,7 @@ namespace
         return found;
     }
 
-    bool Inject(DWORD pid, const fs::path& dll)
+    bool Inject(DWORD pid, const fs::path& dll, bool selftestLogs)
     {
         HANDLE proc = ::OpenProcess(
             PROCESS_CREATE_THREAD | PROCESS_QUERY_INFORMATION | PROCESS_VM_OPERATION |
@@ -206,6 +216,9 @@ namespace
 
         const std::wstring path = dll.wstring();
         const SIZE_T bytes = (path.size() + 1) * sizeof(wchar_t);
+
+        // DllMain looks for this event, so it has to outlive the remote LoadLibrary below.
+        HANDLE noLogs = selftestLogs ? nullptr : bpc::selftest_logs::TurnOff(pid);
 
         void* remote = ::VirtualAllocEx(proc, nullptr, bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
         bool ok = false;
@@ -223,6 +236,7 @@ namespace
                 ::CloseHandle(thread);
             }
         }
+        if (noLogs) ::CloseHandle(noLogs);
         if (remote) ::VirtualFreeEx(proc, remote, 0, MEM_RELEASE);
         ::CloseHandle(proc);
         return ok;
@@ -231,9 +245,10 @@ namespace
 
 int wmain(int argc, wchar_t** argv)
 {
-    // --once may appear anywhere; the first remaining argument, if any, is still the process-name
-    // override (the one-off case argv[1] always meant).
+    // The options may appear anywhere; the first remaining argument, if any, is still the
+    // process-name override (the one-off case argv[1] always meant).
     bool once = false;
+    bool noSelftestLogs = false;
     std::wstring targetArg;
     for (int i = 1; i < argc; ++i)
     {
@@ -248,6 +263,7 @@ int wmain(int argc, wchar_t** argv)
             return ok ? 0 : 1;
         }
         if (::_wcsicmp(argv[i], L"--once") == 0) once = true;
+        else if (::_wcsicmp(argv[i], L"--no-selftest-logs") == 0) noSelftestLogs = true;
         else if (targetArg.empty()) targetArg = argv[i];
     }
 
@@ -321,7 +337,7 @@ int wmain(int argc, wchar_t** argv)
                 // exited by now, so try once more to put this build in place before injecting.
                 if (staged == Staged::Stale) staged = StageLiveDll(dll, live);
                 std::printf("Found pid %lu, injecting ...\n", pid);
-                const bool ok = Inject(pid, live);
+                const bool ok = Inject(pid, live, !noSelftestLogs && SelftestLogsEnabled(dir / "bpcrash.cfg"));
                 std::printf(ok ? "Injected. Reports will be written next to the DLL.\n"
                                 : "Injection failed. Waiting for the next launch.\n");
                 if (once) return ok ? 0 : 1;

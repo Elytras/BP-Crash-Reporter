@@ -42,6 +42,9 @@ namespace bpc::endpoint
         void*    processLocal    = nullptr;
         uint8_t* namePool        = nullptr;   // FNamePool / FNameEntryAllocator
         uint8_t* gObjects        = nullptr;   // FUObjectArray
+
+        // Every line of the self-test came out [+].
+        bool Complete() const { return gObjects && namePool && processEvent && processInternal && processLocal; }
     };
 
     /*

@@ -35,6 +35,7 @@ name pool is enough to catch that.
 #include "../src/loader/StaticSymbols.h"
 #include "../src/loader/FunctionPackage.h"
 #include "../src/loader/FunctionScript.h"
+#include "../src/SelftestLogs.h"
 #include <nlohmann/json.hpp>
 
 using namespace bpc;
@@ -1787,8 +1788,48 @@ void TestReportPrivacy()
     std::printf("report privacy ok\n");
 }
 
+/*
+--no-selftest-logs, both halves in one process: the event named after our own pid is what the loader
+holds while it injects us. Then the rule that keeps the report of a self-test that failed.
+*/
+void TestSelftestLogs()
+{
+    const DWORD pid = ::GetCurrentProcessId();
+    HANDLE otherGame = selftest_logs::TurnOff(pid + 4);
+    CHECK(selftest_logs::Wanted());
+    HANDLE off = selftest_logs::TurnOff(pid);
+    CHECK(!selftest_logs::Wanted());
+    if (off) ::CloseHandle(off);
+    if (otherGame) ::CloseHandle(otherGame);
+    CHECK(selftest_logs::Wanted());
+
+    // An elevated loader's event as the game may see it: it exists, but nobody is let in.
+    ACL nobody{};
+    SECURITY_DESCRIPTOR closed{};
+    ::InitializeAcl(&nobody, sizeof(nobody), ACL_REVISION);
+    ::InitializeSecurityDescriptor(&closed, SECURITY_DESCRIPTOR_REVISION);
+    ::SetSecurityDescriptorDacl(&closed, TRUE, &nobody, FALSE);
+    SECURITY_ATTRIBUTES sa{ sizeof(sa), &closed, FALSE };
+    HANDLE elevated = ::CreateEventW(&sa, TRUE, FALSE, selftest_logs::EventName(pid).text);
+    CHECK(elevated && !selftest_logs::Wanted());
+    ::CloseHandle(elevated);
+
+    int found = 0;
+    endpoint::Resolved all;
+    all.processEvent = all.processInternal = all.processLocal = &found;
+    all.namePool = all.gObjects = reinterpret_cast<uint8_t*>(&found);
+    CHECK(all.Complete());
+    const auto failsWithout = [&](auto one) { auto r = all; r.*one = nullptr; return !r.Complete(); };
+    CHECK(failsWithout(&endpoint::Resolved::processEvent));
+    CHECK(failsWithout(&endpoint::Resolved::processInternal));
+    CHECK(failsWithout(&endpoint::Resolved::processLocal));
+    CHECK(failsWithout(&endpoint::Resolved::namePool));
+    CHECK(failsWithout(&endpoint::Resolved::gObjects));
+}
+
 int main()
 {
+    TestSelftestLogs();
     TestReportPrivacy();
     TestStaticBytecode();
     TestBitfix();
