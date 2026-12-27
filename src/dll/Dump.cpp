@@ -191,6 +191,8 @@ namespace
             (void*)cx->Rsp, (void*)cx->Rbp, (void*)cx->Rax, (void*)cx->Rcx, (void*)cx->Rdx);
         Add("          r8 =0x%p r9 =0x%p rbx=0x%p rsi=0x%p rdi=0x%p\n",
             (void*)cx->R8, (void*)cx->R9, (void*)cx->Rbx, (void*)cx->Rsi, (void*)cx->Rdi);
+        Add("          r10=0x%p r11=0x%p r12=0x%p r13=0x%p r14=0x%p r15=0x%p\n",
+            (void*)cx->R10, (void*)cx->R11, (void*)cx->R12, (void*)cx->R13, (void*)cx->R14, (void*)cx->R15);
 
         if (!plat::BadRead(reinterpret_cast<void*>(rip), 16))
         {

@@ -210,9 +210,8 @@ If a game does break it, the self-test names which of the five resolutions faile
 ## What you get
 
 **Native context.** Exception code, faulting address and access kind, RIP with module RVA, the 16
-bytes at RIP, ten of the general-purpose registers (`rsp`, `rbp`, `rax`, `rcx`, `rdx`, `r8`, `r9`,
-`rbx`, `rsi`, `rdi`), and up to 48 raw stack slots that point into the main module. Written and
-flushed before anything that could itself fault.
+bytes at RIP, the sixteen general-purpose registers, and up to 48 raw stack slots that point into
+the main module. Written and flushed before anything that could itself fault.
 
 **Blueprint stack.** For each frame: the full object path, `self`, the bytecode offset within the
 function, the opcode about to execute (with the callee's name for a call), and up to 64 locals and
