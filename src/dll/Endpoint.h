@@ -80,4 +80,9 @@ namespace bpc::endpoint
 
     int32_t     NumObjects();
     ue::UObject* ObjectByIndex(int32_t i);
+
+    /* Whether any value, off a register or a stack, is the address of a live object. Only the array
+       can tell: a freed object may still read like one, but the entry of its InternalIndex is null by
+       then, or holds another object. `flags` gets that entry's EInternalObjectFlags. */
+    bool IsLive(const ue::UObject* o, int32_t& flags);
 }

@@ -235,6 +235,14 @@ namespace bpc::ue
         return o && o->Class && !(o->Flags & (RF_BeginDestroyed | RF_FinishDestroyed));
     }
 
+    // EInternalObjectFlags, the two a report mentions. They are in the object array's entry.
+
+    enum EInternalObjFlags : int32_t
+    {
+        IOF_Unreachable = 1 << 28,
+        IOF_PendingKill = 1 << 29,
+    };
+
     // FFrame, the live VM frame handed to ProcessInternal.
 
     struct FFrame

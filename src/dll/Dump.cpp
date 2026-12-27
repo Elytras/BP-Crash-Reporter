@@ -219,6 +219,58 @@ namespace
     }
 
     /*
+    The game objects the faulting code had in hand: every live one in a register or in the first
+    words above RSP. A crash in native code often has no Blueprint frame, and then these are the only
+    names that lead to an asset, and through it to the mod that ships it.
+    */
+    void DumpObjects(EXCEPTION_POINTERS* ep)
+    {
+        if (!ep || !ep->ContextRecord) return;
+        const auto* cx = ep->ContextRecord;
+
+        Add("--- objects in registers and on the stack ---\n");
+        constexpr int kMost = 40;
+        const UObject* seen[kMost];
+        int shown = 0;
+        const auto show = [&](const char* where, uintptr_t value)
+        {
+            const auto* o = reinterpret_cast<const UObject*>(value);
+            int32_t flags = 0;
+            if (shown == kMost || !endpoint::IsLive(o, flags)) return;
+            for (int i = 0; i < shown; ++i)
+                if (seen[i] == o) return;
+            seen[shown++] = o;
+
+            /* The package is followed by the objects in between, so a component names its actor. The
+               class has its own package in front when that is another one: for an instance in a level
+               it is the class that leads to the mod. Static, like g_nativeWalk, to spare the stack. */
+            static char name[256], cls[512], outer[512];
+            names::Of(o, name, sizeof(name));
+            names::PathOf(o->Outer ? o->Outer : o, outer, sizeof(outer));
+            const UObject* c = o->Class;
+            if (plat::BadRead(c, sizeof(UObject)) || c->Outer == o->Outer) names::Of(c, cls, sizeof(cls));
+            else names::PathOf(c, cls, sizeof(cls));
+            Add("  %-9s  %s  (%s, %s)%s%s\n", where, name, cls, outer,
+                flags & IOF_Unreachable ? "  [unreachable]" : "", flags & IOF_PendingKill ? "  [pending kill]" : "");
+        };
+
+        const DWORD64* reg = &cx->Rax;   // CONTEXT holds them in a row, in this order
+        for (const char* where : { "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9",
+                                   "r10", "r11", "r12", "r13", "r14", "r15", "rip" })
+            show(where, *reg++);
+
+        const auto* sp = reinterpret_cast<const uintptr_t*>(cx->Rsp);
+        for (int i = 0; i < 128 && !plat::BadRead(sp + i, 8); ++i)
+        {
+            char where[16];
+            ::sprintf_s(where, "rsp+0x%X", i * 8);
+            show(where, sp[i]);
+        }
+        if (!shown) Add("  (none)\n");
+        Add("\n");
+    }
+
+    /*
     Pass 2, the symbolised context. Everything here goes through dbghelp, which allocates, so none
     of it may run before the raw pass above is flushed to disk.
 
@@ -739,6 +791,10 @@ namespace
             if (!OpenReport(reason)) return;
             DumpNative(ep);
             Flush();             // pass 1 is on disk before anything risky runs
+
+            __try { DumpObjects(ep); }
+            __except (EXCEPTION_EXECUTE_HANDLER) { Add("<object pass faulted>\n"); }
+            Flush();
 
             // Capture and flush the actual PCs before entering DbgHelp. It is optional,
             // allocates, and can itself fail when the process is already corrupted.

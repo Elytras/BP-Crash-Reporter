@@ -401,21 +401,39 @@ int32_t endpoint::NumObjects()
     return Read<int32_t>(g_r.gObjects, off);
 }
 
-UObject* endpoint::ObjectByIndex(int32_t i)
+/* The FUObjectItem of object i, or null. The chunk table is read-checked because a crashing thread
+   comes through here too. */
+static const uint8_t* ItemByIndex(int32_t i)
 {
-    if (!g_r.gObjects || i < 0 || i >= NumObjects()) return nullptr;
+    if (!g_r.gObjects || i < 0 || i >= endpoint::NumObjects()) return nullptr;
 
     if (!g_arr.chunked)
     {
         auto* items = Read<uint8_t*>(g_r.gObjects, g_arr.fixedLayout.objects);
         if (!items) return nullptr;
-        return *reinterpret_cast<UObject**>(items + i * g_arr.itemSize + g_arr.itemObjOff);
+        return items + i * g_arr.itemSize;
     }
     auto** chunks = Read<uint8_t**>(g_r.gObjects, g_arr.chunkedLayout.objects);
-    if (!chunks || g_arr.perChunk <= 0) return nullptr;
+    if (g_arr.perChunk <= 0 || plat::BadRead(chunks + i / g_arr.perChunk)) return nullptr;
     uint8_t* chunk = chunks[i / g_arr.perChunk];
     if (!chunk) return nullptr;
-    return *reinterpret_cast<UObject**>(chunk + (i % g_arr.perChunk) * g_arr.itemSize + g_arr.itemObjOff);
+    return chunk + (i % g_arr.perChunk) * g_arr.itemSize;
+}
+
+UObject* endpoint::ObjectByIndex(int32_t i)
+{
+    const uint8_t* item = ItemByIndex(i);
+    return item ? Read<UObject*>(item, g_arr.itemObjOff) : nullptr;
+}
+
+bool endpoint::IsLive(const UObject* o, int32_t& flags)
+{
+    if (plat::BadRead(o, sizeof(UObject))) return false;
+    const uint8_t* item = ItemByIndex(o->Index);
+    if (plat::BadRead(item, g_arr.itemObjOff + 12)) return false;
+    if (Read<const UObject*>(item, g_arr.itemObjOff) != o) return false;
+    flags = Read<int32_t>(item, g_arr.itemObjOff + 8);   // FUObjectItem::Flags follows the Object*
+    return true;
 }
 
 // Init.

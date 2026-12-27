@@ -213,6 +213,27 @@ If a game does break it, the self-test names which of the five resolutions faile
 bytes at RIP, the sixteen general-purpose registers, and up to 48 raw stack slots that point into
 the main module. Written and flushed before anything that could itself fault.
 
+**Objects.** A crash in native code often has no Blueprint frame to name anything, but the objects
+it was working on are usually still in a register or near the top of the stack. This section names
+them:
+
+```
+--- objects in registers and on the stack ---
+  rdx        BP_GunnerCharacter_C_0  (/Game/Character/Gunner/BP_GunnerCharacter:BP_GunnerCharacter_C, /Game/Maps/Cave.Cave:PersistentLevel)
+  rdi        Default__STE_HotRockRT-DoT_C  (STE_HotRockRT-DoT_C, /Game/Landscape/ReactiveTerrain/STE_HotRockRT-DoT)
+  rsp+0x38   StatusEffects  (/Script/FSD:StatusEffectsComponent, /Game/Maps/Cave.Cave.PersistentLevel:BP_GunnerCharacter_C_0)
+```
+
+Each line gives the place, the object's name, its class and its package. A class from another package
+is printed with its path, so an instance in a level still leads to the Blueprint it was made from. The
+package is followed by any objects between it and this one, so a component leads to its owner.
+`[unreachable]` and `[pending kill]` mark an object the engine is about to destroy.
+
+All registers and the first 128 stack words from `rsp` up are checked. Each object is listed once, at
+the first place it was found, and 40 at most. A value counts as an object only if the engine's object
+array still has it at that address. An object that was already freed is therefore not listed, even if
+its memory looks intact: look for the one that still pointed to it.
+
 **Blueprint stack.** For each frame: the full object path, `self`, the bytecode offset within the
 function, the opcode about to execute (with the callee's name for a call), and up to 64 locals and
 arguments rendered by type. That covers ints, floats, bools, names, strings, object references with
@@ -527,7 +548,8 @@ dbghelp, the interceptor is MinHook detouring x86-64 prologues, and the loader i
 `CreateRemoteThread` -- all Win32-only, which is exactly what the mingw cross-compile still targets.
 
 The `selftest` target covers the hand-rolled decoders (pattern scanner, FName pool, opcode table)
-and the dbghelp path, without needing a game:
+and the dbghelp path, without needing a game. It also crashes on purpose with a small fake engine in
+place, and checks which objects the report names:
 
 ```bash
 cmake --build build --config Release --target selftest && build/Release/selftest.exe

@@ -9,6 +9,7 @@ name pool is enough to catch that.
   cmake --build build --config Release --target selftest && build/Release/selftest.exe
 */
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <chrono>
@@ -19,6 +20,8 @@ name pool is enough to catch that.
 #include <vector>
 
 #include "../src/dll/Bytecode.h"
+#include "../src/dll/Dump.h"
+#include "../src/dll/Interceptor.h"
 #include "../src/dll/NamePool.h"
 #include "../src/dll/PendingCall.h"
 #include "../src/dll/Platform.h"
@@ -1827,6 +1830,174 @@ void TestSelftestLogs()
     CHECK(failsWithout(&endpoint::Resolved::gObjects));
 }
 
+/* What Dump.cpp takes from the rest of the DLL. Its reports land beside this module, null being the
+   exe, and no thread here has been through a Blueprint hook. */
+HMODULE g_SelfModule = nullptr;
+const interceptor::Frame* interceptor::Stack(int& count) { count = 0; return nullptr; }
+
+namespace
+{
+    constexpr DWORD64 kNowhere = 0x10;   // the unmapped address Crash() runs into
+    CONTEXT g_afterCrash;
+
+    /* Runs behind the DLL's handler: with the report written, the test goes on where Crash() left
+       off. A fault inside the report is left alone, since the report has to cope with it. */
+    LONG CALLBACK GoOn(EXCEPTION_POINTERS* ep)
+    {
+        if (ep->ContextRecord->Rip != kNowhere) return EXCEPTION_CONTINUE_SEARCH;
+        *ep->ContextRecord = g_afterCrash;
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+
+    /* Crashes with the registers and stack words that `set` fills in, all others zero, and returns
+       once the report is written. The handler runs right below `stack`, over the rest of this
+       frame, so nothing but the return may follow. */
+    template <class Set>
+    __declspec(noinline) void Crash(Set set)
+    {
+        static CONTEXT at;
+        static volatile bool reported;
+        uintptr_t stack[160]{};
+        reported = false;
+        ::RtlCaptureContext(&g_afterCrash);
+        if (reported) return;
+        reported = true;
+        at = g_afterCrash;
+        ::memset(&at.Rax, 0, 16 * sizeof(DWORD64));
+        set(at, stack);
+        at.Rsp = reinterpret_cast<DWORD64>(stack);
+        at.Rip = kNowhere;
+        ::RtlRestoreContext(&at, nullptr);
+    }
+
+    // The report this process has just written. Nothing of it stays on the disk.
+    std::string TakeReport()
+    {
+        namespace fs = std::filesystem;
+        wchar_t exe[MAX_PATH]{};
+        ::GetModuleFileNameW(nullptr, exe, MAX_PATH);
+        const auto pid = L"_" + std::to_wstring(::GetCurrentProcessId()) + L"_";
+        std::ostringstream text;
+        for (const auto& file : fs::directory_iterator(fs::path(exe).parent_path()))
+        {
+            const auto name = file.path().filename().wstring();
+            const bool report = name.starts_with(L"bpcrash_") && name.find(pid) != name.npos;
+            if (report) text << std::ifstream(file.path(), std::ios::binary).rdbuf();
+            if (report || name == L"bpcrash_status.txt") fs::remove(file.path());
+        }
+        return text.str();
+    }
+
+    /*
+    The objects a crash report names, from the scan that finds the object array to the lines in the
+    file. A freed object still reads like one in memory, so only the array can tell: its entry is
+    null, or holds the object that took the place.
+    */
+    void TestCrashObjects()
+    {
+        using namespace ue;
+        struct Item { const UObject* object; int32_t flags, cluster, serial, pad; };   // FUObjectItem
+        static std::vector<Item> first(0x10000), second(0x10);
+        static Item* chunks[] = { first.data(), second.data() };
+        static struct { Item** chunks; void* preallocated; int32_t maxElements, numElements, maxChunks, numChunks; }
+            array{ chunks, nullptr, 0x60000, 0x10010, 6, 2 };                          // FChunkedFixedUObjectArray
+        // Only the DLL's scan reads the array, so its address has to escape or the optimizer drops it.
+        static const void* volatile used;
+        used = &array;
+
+        static void* vtable[2]{};
+        static UClass objects[8]{};
+        const auto make = [&](int i, int32_t index, const char* name, int number, int cls, int outer)
+        {
+            objects[i].VTable = vtable;
+            objects[i].Index = index;
+            objects[i].Name = { static_cast<int32_t>(PutName(0x100 + i * 0x40, name)), number };
+            objects[i].Class = &objects[cls];
+            objects[i].Outer = outer < 0 ? nullptr : &objects[outer];
+            (index < 0x10000 ? first[index] : second[index - 0x10000]).object = &objects[i];
+        };
+        make(0, 0, "/Game/Rock/STE_Rock", 0, 1, -1);
+        make(1, 1, "STE_Rock_C", 0, 1, 0);
+        make(2, 2, "Default__STE_Rock_C", 0, 1, 0);
+        make(3, 3, "/Game/Maps/Cave", 0, 1, -1);
+        make(4, 4, "STE_Rock_C", 8, 1, 3);           // an instance in a level
+        make(5, 5, "Mesh", 0, 1, 4);                 // and a component of it
+        make(6, 0x10003, "SecondChunk", 0, 1, 0);
+        make(7, 6, "Freed", 0, 1, 0);
+        first[4].flags = 1 << 28;                    // EInternalObjectFlags::Unreachable
+        first[5].flags = 1 << 29;                    // PendingKill
+        first[6].object = nullptr;                   // what FreeUObjectIndex leaves of object 7
+        // Three more that read like objects: one whose index went to another, and two out of range.
+        static UObject stale[] = { objects[2], objects[2], objects[2] };
+        stale[1].Index = -1;
+        stale[2].Index = 0x10010;
+
+        CHECK(endpoint::TryInit() == endpoint::Progress::NotYet);   // no Blueprint function in here
+        CHECK(endpoint::NumObjects() == 0x10010);
+        dump::Arm();
+        PVOID goOn = ::AddVectoredExceptionHandler(0, &GoOn);
+
+        const auto at = [](const void* p) { return reinterpret_cast<uintptr_t>(p); };
+        const std::string title = "--- objects in registers and on the stack ---\n";
+        const auto section = [&](const std::string& report)
+        {
+            const auto from = report.find(title);
+            return from == report.npos ? "no such section" : report.substr(from, report.find("\n\n", from) + 1 - from);
+        };
+
+        Crash([&](CONTEXT& cx, uintptr_t* sp)
+        {
+            cx.Rcx = at(&objects[2]);
+            cx.Rdx = at(&objects[7]);
+            cx.R8 = at(&stale[0]);
+            cx.R9 = at(&stale[1]);
+            cx.R10 = at(&stale[2]);
+            cx.R11 = 0x1234;                         // unreadable
+            cx.R13 = at(&objects[4]);
+            sp[0] = at(&objects[2]);                 // named already
+            sp[3] = at(&objects[5]);
+            sp[127] = at(&objects[6]);
+            sp[128] = at(&objects[3]);               // one word too far up
+        });
+        auto report = TakeReport();
+        CHECK(section(report) == title +
+              "  rcx        Default__STE_Rock_C  (STE_Rock_C, /Game/Rock/STE_Rock)\n"
+              "  r13        STE_Rock_C_7  (/Game/Rock/STE_Rock:STE_Rock_C, /Game/Maps/Cave)  [unreachable]\n"
+              "  rsp+0x18   Mesh  (/Game/Rock/STE_Rock:STE_Rock_C, /Game/Maps/Cave:STE_Rock_C_7)  [pending kill]\n"
+              "  rsp+0x3F8  SecondChunk  (STE_Rock_C, /Game/Rock/STE_Rock)\n");
+        char r13[32];
+        ::snprintf(r13, sizeof(r13), " r13=0x%p", static_cast<void*>(&objects[4]));
+        CHECK(report.find(r13) != report.npos);
+        CHECK(report.ends_with("=== end of report ===\n"));
+        std::printf("%s", section(report).c_str());
+
+        // More objects than a report lists.
+        static UObject many[60];
+        Crash([&](CONTEXT&, uintptr_t* sp)
+        {
+            for (int i = 0; i < 60; ++i)
+            {
+                many[i] = objects[2];
+                many[i].Index = 100 + i;
+                first[100 + i].object = &many[i];
+                sp[i] = at(&many[i]);
+            }
+        });
+        const auto capped = section(TakeReport());
+        CHECK(std::count(capped.begin(), capped.end(), '\n') == 1 + 40);
+
+        // An object array that is gone must cost its own section and nothing after it.
+        array.chunks = reinterpret_cast<Item**>(0x10);
+        Crash([&](CONTEXT& cx, uintptr_t*) { cx.Rcx = at(&objects[2]); });
+        report = TakeReport();
+        CHECK(section(report) == title + "  (none)\n");
+        CHECK(report.ends_with("=== end of report ===\n"));
+
+        ::RemoveVectoredExceptionHandler(goOn);
+        std::printf("objects ok\n");
+    }
+}
+
 int main()
 {
     TestSelftestLogs();
@@ -1843,6 +2014,7 @@ int main()
     TestTriage();
     TestMintfixedContext();
     TestPakCompatibility();
+    TestCrashObjects();
     if (g_fails) { std::printf("%d CHECK(s) FAILED\n", g_fails); return 1; }
     std::printf("all ok\n");
     return 0;

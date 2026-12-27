@@ -126,11 +126,11 @@ add_executable(report_selection_test tests/report_selection.cpp)
 # Native unwind decision regressions plus a live x64 backend smoke test on Windows.
 add_executable(native_unwind_test tests/native_unwind.cpp src/dll/Platform_Win32.cpp)
 
-# Pure decoders only, no game required.
-add_executable(selftest tests/selftest.cpp src/dll/Symbols.cpp src/dll/Platform_Win32.cpp src/loader/Triage.cpp src/loader/Bitfix.cpp src/loader/AssetAnalysis.cpp src/loader/MintfixedContext.cpp src/loader/BlueprintRefs.cpp src/loader/PakContent.cpp)
+# No game required: the pure decoders, and a crash of its own with a fake engine behind it.
+add_executable(selftest tests/selftest.cpp src/dll/Dump.cpp src/dll/Endpoint.cpp src/dll/Symbols.cpp src/dll/Platform_Win32.cpp src/loader/Triage.cpp src/loader/Bitfix.cpp src/loader/AssetAnalysis.cpp src/loader/MintfixedContext.cpp src/loader/BlueprintRefs.cpp src/loader/PakContent.cpp)
 target_include_directories(selftest PRIVATE ${minhook_SOURCE_DIR}/include)
 target_link_libraries(selftest PRIVATE nlohmann_json::nlohmann_json)
-target_compile_definitions(selftest PRIVATE PSAPI_VERSION=2)
+target_compile_definitions(selftest PRIVATE PSAPI_VERSION=2 BPC_REPORTER_VERSION="${PROJECT_VERSION}")
 if(MSVC)
     set_target_properties(selftest PROPERTIES LINK_FLAGS "/DEBUG")   # give it a PDB to find
 else()

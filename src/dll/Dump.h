@@ -7,7 +7,8 @@ The report is produced in two passes, in this order:
 
   1. Native context, allocation-free, written and flushed immediately. Exception code, faulting
      address, RIP + module RVA, the faulting bytes, and a return-address scan of the stack. If
-     everything after this dies, this much is already on disk.
+     everything after this dies, this much is already on disk. The names of the live objects in the
+     registers and on the stack come right after it, SEH-guarded.
   2. Blueprint stack, SEH-guarded per frame. Function path, bytecode offset, the instruction, and
      the typed locals and arguments.
 
